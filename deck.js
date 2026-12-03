@@ -1777,22 +1777,17 @@ window.__memoryDeckHandleFiles=async(files,options={})=>{
     if(failed)msg+=' '+failed+'本は処理できませんでした。';
     // Optional quality/replay enhancement work continues silently in the background.
     progressText.textContent=msg;
-    const standalone=window.matchMedia?.('(display-mode: standalone)')?.matches||navigator.standalone===true;
-    let notice=msg;
-    if(added&&!standalone){
-      try{
-        if(!localStorage.getItem('memory-deck-home-hint-v1')){
-          notice+=' 継続して使う場合は、ホーム画面への追加とデッキのバックアップがおすすめです。';
-          localStorage.setItem('memory-deck-home-hint-v1','1');
-        }
-      }catch(e){}
-    }
     if(errors.length){
       window.MemoryI18n.setMessage(deckNotice, '{0}', () => errors.map(({name,error}) =>
-        name + ': ' + window.MemoryI18n.errorDetail(error)).join(' / ') +
-        (notice===msg?'':window.MemoryI18n.translate(notice.slice(msg.length))));
-    }else window.MemoryI18n.setText(deckNotice,notice);
-    deckNotice.className='note deckNotice '+(failed?'warn':'ok');
+        name + ': ' + window.MemoryI18n.errorDetail(error)).join(' / '));
+      deckNotice.className='note deckNotice warn';
+    }else if(options.gifOnly||duplicates){
+      window.MemoryI18n.setText(deckNotice,msg);
+      deckNotice.className='note deckNotice ok';
+    }else{
+      window.MemoryI18n.setText(deckNotice,'');
+      deckNotice.className='note deckNotice';
+    }
     if(batchSourceIds.length&&!options.gifOnly){
       const creation=await buildDeckCreation(batchSourceIds);
       if(creation){

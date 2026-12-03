@@ -7,10 +7,11 @@ function u64(v,p){return v.getUint32(p)*4294967296+v.getUint32(p+4);}
 function put64(v,p,n){v.setUint32(p,Math.floor(n/4294967296));v.setUint32(p+4,n>>>0);}
 function boxes(v,from,to){
   const result=[];
-  for(let p=from;p+8<=to;){
+  for(let p=from;p<to;){
+    if(p+8>to)throw Error('MP4のボックスヘッダーが不正です');
     let size=v.getUint32(p),header=8;
     if(size===1){if(p+16>to)throw Error('MP4の拡張ボックスが不正です');size=u64(v,p+8);header=16;}
-    if(size===0)size=to-p;
+    else if(size===0)size=to-p;
     if(!Number.isSafeInteger(size)||size<header||p+size>to)throw Error('MP4のボックス長が不正です');
     const type=String.fromCharCode(...new Uint8Array(v.buffer,v.byteOffset+p+4,4));
     result.push({type,from:p,data:p+header,end:p+size});
@@ -19,10 +20,23 @@ function boxes(v,from,to){
   return result;
 }
 const find=(items,type)=>items.find(x=>x.type===type);
-const version=(v,b)=>v.getUint8(b.data);
-const flags=(v,b)=>v.getUint8(b.data+1)*65536+v.getUint8(b.data+2)*256+v.getUint8(b.data+3);
+function requireBytes(box,position,length){
+  if(position<box.data||!Number.isSafeInteger(length)||length<0||position>box.end-length)
+    throw Error('MP4の'+box.type+'ボックスが途中で切れています');
+}
+function version(v,b){
+  requireBytes(b,b.data,4);
+  const value=v.getUint8(b.data);
+  if(value>1)throw Error('MP4のボックスバージョンが不正です');
+  return value;
+}
+function flags(v,b){
+  requireBytes(b,b.data,4);
+  return v.getUint32(b.data)&0xffffff;
+}
 function header(v,b,kind){
   const wide=version(v,b)===1;
+  requireBytes(b,b.data,kind==='tkhd'?(wide?36:24):(wide?32:20));
   if(kind==='tkhd'){
     const id=v.getUint32(b.data+(wide?20:12));
     const pos=b.data+(wide?28:20); // v1 tkhd duration begins at +28 (not reserved fields at +32)
@@ -45,48 +59,74 @@ function parseTracks(v,moovBoxes){
     const mdhd=find(boxes(v,mdia.data,mdia.end),'mdhd');
     if(!mdhd)continue;
     const movie=header(v,tkhd,'tkhd'),media=header(v,mdhd,'mdhd');
-    if(media.scale)tracks.set(movie.id,{movie,media,end:0});
+    if(media.scale)tracks.set(movie.id,{movie,media,decodeEnd:0,start:Infinity,end:-Infinity});
   }
   return tracks;
 }
 function trexDefaults(v,mvex){
   const values=new Map();
-  if(mvex)for(const b of boxes(v,mvex.data,mvex.end))
-    if(b.type==='trex')values.set(v.getUint32(b.data+4),v.getUint32(b.data+12));
+  if(mvex)for(const b of boxes(v,mvex.data,mvex.end)){
+    if(b.type!=='trex')continue;
+    requireBytes(b,b.data,24);
+    values.set(v.getUint32(b.data+4),v.getUint32(b.data+12));
+  }
   return values;
+}
+function scanRun(v,run,decodeTime,defaultDuration,track){
+  const signedOffset=version(v,run)===1;
+  requireBytes(run,run.data,8);
+  const rf=flags(v,run),count=v.getUint32(run.data+4);
+  const hasDuration=!!(rf&0x100);
+  const hasOffset=!!(rf&0x800);
+  const durationField=hasDuration?4:0;
+  const offsetField=durationField+(rf&0x200?4:0)+(rf&0x400?4:0);
+  const stride=offsetField+(hasOffset?4:0);
+  let position=run.data+8+(rf&1?4:0)+(rf&4?4:0);
+  requireBytes(run,position,count*stride);
+  if(!count)return decodeTime;
+  // When omitted, every sample uses the default duration. Avoid walking a
+  // table with zero or irrelevant per-sample fields.
+  if(!hasDuration&&!hasOffset){
+    const end=decodeTime+count*defaultDuration;
+    if(!Number.isSafeInteger(end))throw Error('MP4の再生時間が不正です');
+    track.start=Math.min(track.start,decodeTime);
+    track.end=Math.max(track.end,end);
+    return end;
+  }
+  for(let i=0;i<count;i++,position+=stride){
+    const duration=hasDuration?v.getUint32(position):defaultDuration;
+    const offset=hasOffset?(signedOffset?v.getInt32(position+offsetField):v.getUint32(position+offsetField)):0;
+    const start=decodeTime+offset,end=start+duration;
+    decodeTime+=duration;
+    if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||!Number.isSafeInteger(decodeTime))
+      throw Error('MP4の再生時間が不正です');
+    track.start=Math.min(track.start,start);
+    track.end=Math.max(track.end,end);
+  }
+  return decodeTime;
 }
 function scanFragment(v,traf,tracks,defaults){
   const list=boxes(v,traf.data,traf.end);
   const tfhd=find(list,'tfhd'),tfdt=find(list,'tfdt');
-  if(!tfhd||!tfdt)return;
+  if(!tfhd)return;
+  requireBytes(tfhd,tfhd.data,8);
   const id=v.getUint32(tfhd.data+4),track=tracks.get(id);
   if(!track)return;
   const f=flags(v,tfhd);
-  let off=tfhd.data+8;
-  if(f&1)off+=8;
-  if(f&2)off+=4;
-  let defaultDuration=defaults.get(id)||0;
-  if(f&8){defaultDuration=v.getUint32(off);off+=4;}
-  const base=version(v,tfdt)===1?u64(v,tfdt.data+4):v.getUint32(tfdt.data+4);
-  let end=base,hasSamples=false;
-  for(const run of list){
-    if(run.type!=='trun')continue;
-    const rf=flags(v,run),count=v.getUint32(run.data+4);
-    let p=run.data+8;
-    if(rf&1)p+=4;
-    if(rf&4)p+=4;
-    let total=0;
-    for(let i=0;i<count;i++){
-      let dur=defaultDuration;
-      if(rf&0x100){dur=v.getUint32(p);p+=4;}
-      if(rf&0x200)p+=4;
-      if(rf&0x400)p+=4;
-      if(rf&0x800)p+=4;
-      total+=dur;
-    }
-    if(count){hasSamples=true;end+=total;}
+  const off=tfhd.data+8+(f&1?8:0)+(f&2?4:0);
+  requireBytes(tfhd,off,(f&8?4:0)+(f&0x10?4:0)+(f&0x20?4:0));
+  const defaultDuration=f&8?v.getUint32(off):defaults.get(id)||0;
+  let decodeTime=track.decodeEnd;
+  if(tfdt){
+    const wide=version(v,tfdt)===1;
+    requireBytes(tfdt,tfdt.data+4,wide?8:4);
+    decodeTime=wide?u64(v,tfdt.data+4):v.getUint32(tfdt.data+4);
+    if(!Number.isSafeInteger(decodeTime))throw Error('MP4の開始時間が不正です');
   }
-  if(hasSamples)track.end=Math.max(track.end,end);
+  for(const run of list){
+    if(run.type==='trun')decodeTime=scanRun(v,run,decodeTime,defaultDuration,track);
+  }
+  track.decodeEnd=decodeTime;
 }
 function patch(buffer,expectedSeconds,options={}){
   const view=new DataView(buffer),roots=boxes(view,0,buffer.byteLength);
@@ -101,22 +141,33 @@ function patch(buffer,expectedSeconds,options={}){
     for(const child of boxes(view,fragment.data,fragment.end))
       if(child.type==='traf')scanFragment(view,child,tracks,defaults);
   }
-  const durations=[...tracks.values()].filter(t=>t.end>0).map(t=>t.end/t.media.scale);
-  const seconds=Math.max(0,...durations);
+  const presented=[...tracks.values()].filter(t=>t.start<t.end&&t.end>0);
+  let firstPts=Infinity,lastPts=0;
+  for(const t of presented){
+    firstPts=Math.min(firstPts,t.start/t.media.scale);
+    lastPts=Math.max(lastPts,t.end/t.media.scale);
+  }
+  const initialPts=Math.max(0,firstPts);
+  const seconds=lastPts-initialPts;
   if(!Number.isFinite(seconds)||seconds<=0)throw Error('MP4の再生時間を取得できませんでした');
   if(Number.isFinite(expectedSeconds)&&Math.abs(seconds-expectedSeconds)>Math.max(1.5,expectedSeconds*.12))
     throw Error('録画した動画の再生時間が予定と一致しません。再度お試しください');
   const previousHeaderSeconds=movie.duration/movie.scale;
   setDuration(view,movie,seconds*movie.scale);
-  for(const t of tracks.values()){
-    if(!t.end)continue;
-    if(!options.preserveMediaDuration)setDuration(view,t.media,t.end);
-    setDuration(view,t.movie,t.end/t.media.scale*movie.scale);
+  for(const t of presented){
+    const duration=t.end/t.media.scale-initialPts;
+    t.seconds=duration;
+    if(!options.preserveMediaDuration)setDuration(view,t.media,duration*t.media.scale);
+    setDuration(view,t.movie,duration*movie.scale);
   }
-  if(mvex)for(const b of boxes(view,mvex.data,mvex.end))
-    if(b.type==='mehd')setDuration(view,{pos:b.data+4,wide:version(view,b)===1},seconds*movie.scale);
+  if(mvex)for(const b of boxes(view,mvex.data,mvex.end)){
+    if(b.type!=='mehd')continue;
+    const wide=version(view,b)===1;
+    requireBytes(b,b.data+4,wide?8:4);
+    setDuration(view,{pos:b.data+4,wide},seconds*movie.scale);
+  }
   return {buffer,patched:true,seconds,previousHeaderSeconds,
-    tracks:[...tracks.values()].map(t=>({seconds:t.end/t.media.scale}))};
+    tracks:[...tracks.values()].map(t=>({seconds:t.seconds||0}))};
 }
 async function browserDuration(blob){
   if(typeof document==='undefined'||typeof URL.createObjectURL!=='function')return null;

@@ -112,7 +112,7 @@
 .labMiracleHalo{position:absolute;inset:-35%;opacity:0}
 .labMiracleCenter{position:relative;z-index:3;width:min(92vw,620px);padding:28px 18px;filter:drop-shadow(0 8px 20px #0007)}
 .labMiracleKicker{font-size:clamp(14px,4vw,22px);font-weight:950;letter-spacing:.08em}
-.labMiracleTitle{margin-top:8px;font-size:clamp(48px,15vw,96px);line-height:.95;font-weight:1000;letter-spacing:-.04em}
+.labMiracleTitle{margin-top:8px;font-size:clamp(48px,15vw,96px);line-height:.95;font-weight:1000;letter-spacing:-.04em;overflow-wrap:anywhere;text-wrap:balance}
 .labMiracleSub{margin-top:14px;font-size:clamp(14px,4.6vw,26px);font-weight:1000;letter-spacing:.08em}
 .labMiracleSparkles{position:absolute;inset:0;z-index:2}
 .labMiracleSparkles span{
@@ -264,6 +264,9 @@
   gap:8px;align-items:center;justify-content:center;width:min(94vw,520px)
 }
 #labMiracleOverlay.final-photo .labMiracleActions{display:flex}
+#labMiracleOverlay.show:not(.final-photo) .labMiracleActions{display:flex}
+#labMiracleOverlay.show:not(.final-photo) .labMiracleActions button:not(#labMiracleBack){display:none}
+#labMiracleOverlay.show:not(.final-photo) #labMiracleBack{flex:0 1 auto}
 #labMiracleOverlay .labMiracleActions button{
   flex:1;min-width:0;padding:11px 13px;border-radius:999px;
   background:rgba(16,12,20,.68);border:1px solid #ffffff80;
@@ -684,3 +687,11 @@ body.labPhotoViewerOpen{overflow:hidden}
 #labMiracleOverlay:not(.final-photo) .labMiracleSub{
   display:none!important;
 }
+.mediaSaveFallback{
+  position:fixed;left:50%;bottom:max(1rem,env(safe-area-inset-bottom));
+  transform:translateX(-50%);z-index:45000;
+  display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;width:max-content;max-width:calc(100vw - 2rem);
+  padding:.65rem .9rem;border:1px solid #eadfd8;border-radius:.8rem;
+  background:#fffaf5;box-shadow:0 4px 18px #39202022;
+}
+#labMiracleOverlay:lang(en) .labMiracleTitle{line-height:1.1!important}

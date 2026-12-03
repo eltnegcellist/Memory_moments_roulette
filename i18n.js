@@ -5,17 +5,20 @@
   // Match CooTrio's selectable locales; "en" is English UI here, not ASR auto-detection.
   const LANGUAGES = ['ja','en'];
   const LANGUAGE_NAMES = {ja:'日本語',en:'English'};
-  const MODE_KEY = 'memory-roulette-language-mode-v1';
-  const LANGUAGE_KEY = 'memory-roulette-language-v1';
+  const experimentSuffix = document.body?.hasAttribute('data-roulette-experiment') ? '-experiment' : '';
+  const MODE_KEY = 'memory-roulette-language-mode-v1' + experimentSuffix;
+  const LANGUAGE_KEY = 'memory-roulette-language-v1' + experimentSuffix;
   // Source, English, German, French, Spanish, Simplified Chinese, Korean, Thai,
   // Hindi, Arabic, Vietnamese, Tagalog. Missing translations fall back to English.
   const ROWS = [["動画","Video"],["思い出ルーレット","Memory Roulette"],["おみくじ","Fortune"],["新しい動画から作る","Create from a new video"],["過去の動画から作る","Create from saved videos"],["動画を選ぶ","Choose video"],["保存した動画を選ぶ","Choose a saved video"],["友達からもらったルーレットを回す","Play a roulette from a friend"],["受け取ったルーレットを遊ぶ","Play received roulettes"],["そのほかの機能","More features"],["お気に入り","Favorites"],["履歴","History"],["GIF作成","Create GIF"],["設定","Settings"],["共有する","Share"],["受け取って遊ぶ","Receive and play"],["ルーレットを送る","Send a roulette"],["アプリの使い方を見る","How to play"],["このアプリの特長","App features"],["かんたん操作","Easy to use"],["動画を選んで遊べる","Pick a video and play"],["登録不要","No registration"],["アカウント作成なし","No account needed"],["動画は端末内で処理","Videos stay on your device"],["元動画を外部送信しない","Original videos are not uploaded"],["ホーム","Home"],["戻る","Back"],["使い方","How to play"],["設定・データ管理","Settings & data"],["ルーレット設定","Roulette settings"],["抽出枚数","Frames to extract"],["おまかせ（8〜15枚）","Automatic (8–15 frames)"],["通常ルーレットにする","Roulette without fortunes"],["運勢サンプルを表示する","Show sample fortunes"],["データ管理","Data management"],["アプリバージョン","App version"],["保存済み動画をすべて削除","Delete all saved videos"],["バックアップを書き出す","Export backup"],["バックアップから復元","Restore backup"],["閉じる","Close"],["すべて選択","Select all"],["選択を解除","Clear selection"],["新しい順","Newest first"],["古い順","Oldest first"],["よく遊んだ順","Most played"],["運勢","Fortune"],["大大吉","Excellent luck"],["大吉","Great luck"],["中吉","Good luck"],["小吉","A little luck"],["吉","Luck"],["末吉","Luck is coming"],["凶","Be careful"],["大凶","Take a break"],["特大吉","Extra-special luck"],["大逆転大吉","Surprise great luck"],["特大吉！","Extra-special luck!"],["大逆転大吉！","Surprise great luck!"],["思い出ルーレットおみくじ","Memory Roulette Fortune"],["結果発表","The result"],["ルーレット抽選中…","Spinning the roulette…"],["自分では選ばなかった一枚に出会う","Discover a moment you would not have chosen"],["特別な一瞬を引きました","You found a special moment"],["もう一度、その瞬間へ","Back to that moment"],["まもなくスローリプレイ","Slow replay starting soon"],["大逆転の瞬間","A surprising turnaround"],["特大吉の一瞬","An extra-lucky moment"],["この一枚をゆっくり表示します","We’ll replay this photo slowly"],["大凶かと思ったら…","Just when you thought it was the worst luck…"],["大凶から一転。今日は大逆転大吉！","An amazing turnaround from terrible luck to great luck!"],["大凶……","Terrible luck…"],["……あれ？","…wait?"],["まだ終わっていません","It's not over yet"],["逆再生を準備中…","Preparing reverse replay…"],["特別な一瞬へ","To a special moment"],["逆再生で近づいています","Replaying backward toward the moment"],["保存した連続コマをスロー再生中","Replaying saved frames in slow motion"],["逆向きフレームリプレイ","Reverse frame replay"],["今日のラッキーカラー","Today's lucky color"],["今日のラッキーポイント","Today's lucky detail"],["共有先を選ぶ","Choose where to share"],["↓ 端末に保存","↓ Save to device"],["このルーレットを共有する","Share this roulette"],["特別な運勢。思いがけない一瞬との出会いまで、今日のおみくじの結果です。","A special fortune! Even this unexpected moment is part of today’s lucky draw."],["今日は特別ないい日。笑顔で過ごすとさらに運気アップ！","Today is extra lucky. Keep smiling!"],["いい流れの日。落ち着いて進めばいいことがありそう。","Things are going well. Take it calmly and good things may follow."],["小さな幸せを見つけられる日。やさしい気持ちで。","A day to discover little joys. Be kind to yourself and others."],["安定したいい日。いつも通りがいちばんの近道です。","A peaceful, steady day. Your usual rhythm is just right."],["これからじわっと上向き。あせらずゆっくりいこう。","Your luck is gradually improving. No need to rush."],["今日は慎重めで。無理せず、のんびりが吉です。","Take it easy today. Rest and do not push yourself."],["ひと休みの日。深呼吸して、気楽にいきましょう。","Time for a little break. Breathe deeply and relax."]];
 
   const ENGLISH_EXTRA = {
+    'もう一度回す':'Spin again',
+    '動画のサイズを取得できません':'Could not read the video dimensions',
+    '受信データの検証機能を読み込めませんでした。':'Could not load the received-roulette verification code.',
     '特別リプレイ':'Special replay',
     '保存した写真':'Saved photos','作ったルーレット':'Created roulettes',
     'ルーレットの表示':'Roulette display','ランダム表示':'Random slideshow',
-    '円盤ルーレット':'Photo wheel',
     'ルーレットを回す':'Spin the wheel','ストップ':'Stop','減速中…':'Slowing down…','準備中…':'Preparing…',
     'ルーレット・データ':'Roulette & data','動画から作る':'From video',
     'もらったファイルを開く':'Open received file','ルーレットを作る':'Create roulette',
@@ -25,14 +28,13 @@
     '新しい動画':'New video','過去の動画':'Saved videos','準備中...':'Preparing…',
     '動画を管理':'Manage videos','動画を選択してください':'Select videos',
     '共有ファイルを準備しています…':'Preparing a share file…',
-    '共有する内容':'Content to share','共有する':'Share',
+    '共有する内容':'Content to share',
     '思い出のルーレットを届ける':'Send a memory roulette',
     '⇧ HTMLを直接共有する':'⇧ Share HTML directly',
     '↓ LINE用ZIPを保存する':'↓ Save ZIP for LINE',
     'ファイルができました！':'Your file is ready!',
     'ひみつスタンプ':'Secret stamp','直前を取り消す':'Undo last action',
     '受け取ったファイルを選ぶ':'Choose received file',
-    'このアプリが目指すこと':'What this app is about',
     '自分では選ばなかった一枚に、偶然出会う。':'Find a moment you would never have picked yourself.',
     'ルーレットを回してストップ':'Spin the roulette and stop',
     '残したい一瞬を保存':'Save a moment worth keeping',
@@ -96,7 +98,6 @@
   "共有する停止コマ": "Choose a stopping frame",
   "動画・写真では、選んだコマで停止します。実際に引いた結果を選ぶか、別のコマを指定できます。": "For videos and photos, you can choose a previous result or a different frame to stop on.",
   "過去に止まった結果から選ぶ": "Choose a previous result",
-  "すべてのコマから選ぶ": "Choose from all frames",
   "ルーレットを共有する": "Share a roulette",
   "🎬 抽選からSTOPまでの動画": "🎬 Video from spin to stop",
   "🎲 相手も遊べるルーレットファイル": "🎲 Playable roulette file",
@@ -116,7 +117,6 @@
   "画像をタップすると不透明なスタンプを置きます。顔以外の名前・場所・背景にも注意してください。自動顔検出ではありません。": "Tap the image to place an opaque stamp. Check names, locations and backgrounds too: this is not automatic face detection.",
   "種類": "Type",
   "大きさ": "Size",
-  "0個のスタンプ": "0 stamps",
   "位置を全コマへコピー": "Copy position to all frames",
   "共有前に前後のコマを確認してください。動く顔や背景はスタンプからはみ出すことがあります。確認チェックは不要です。": "Check frames before and after sharing: moving faces or backgrounds may extend beyond a stamp.",
   "加工して保存・共有する": "Edit, save & share",
@@ -143,7 +143,6 @@
   "0.2秒ごと（おすすめ・毎秒5コマ）": "Every 0.2 s (recommended · 5 fps)",
   "0.5秒ごと（毎秒2コマ）": "Every 0.5 s (2 fps)",
   "1秒ごと（毎秒1コマ）": "Every 1 s (1 fps)",
-  "選んだ動画からGIFを作る": "Create GIF from selected video",
   "🐻 ひみつスタンプでGIFを作る": "🐻 Create GIF with secret stamps",
   "GIFを保存して見る": "Save and view GIF",
   "「お気に入りに保存」で残した写真です。見返したい写真だけをここにまとめます。": "Photos saved as favorites appear here.",
@@ -229,24 +228,17 @@
   "遊ぶ": "Play",
   "画像が保存されていません。": "No images were saved.",
   "再生できません：": "Cannot play: ",
-  "削除": "Delete",
   "受信したルーレットと抽選履歴を端末から削除しますか？": "Delete the received roulette and its draw history from this device?",
   "削除できませんでした：": "Could not delete: ",
   "件のルーレット": " roulettes",
   "まだありません": "None yet",
-  "このルーレットの元になった保存済み動画データが削除されているため、再生できません。履歴自体は削除できます。": "This roulette cannot be played because its saved source video frames were deleted. The history record can still be removed.",
   "削除しますか？": "Delete?",
   "この瞬間！": "This moment!",
-  "画像をもう一度タップすると再開します": "Tap the image again to restart",
   "タップで再開": "Tap to restart",
   "画像をタップすると再開します": "Tap the image to restart",
   "0個の一瞬をバックアップから復元しました。": "Restored zero moments from backup.",
   "個の一瞬をバックアップから復元しました。": " moments restored from backup.",
-  "バックアップの動画IDが既存データと重複しています": "Video ID in the backup duplicates existing data.",
-  "バックアップのフレームIDが既存データと重複しています": "Frame ID in the backup duplicates existing data.",
-  "バックアップのリプレイIDが既存データと重複しています": "Replay ID in the backup duplicates existing data.",
   "一時保存できませんでした": "Could not save temporary data.",
-  "保存容量またはフレーム数の上限により、バックアップをすべて復元できません": "The backup could not be fully restored because storage or frame count limits were reached.",
   "バックアップを復元しています… ": "Restoring backup… ",
   "個の一瞬を準備": " moments prepared",
   "復元中にデータが変更されました。もう一度お試しください": "Data changed during restore. Please try again.",
@@ -262,13 +254,6 @@
   "大凶……と思いきや、この一枚で全部ひっくり返りました。": "It looked like terrible luck, but this photo changed everything.",
   "運勢は大凶。でも、この一瞬を見たら今日は最高の日。": "The fortune was terrible, but this moment makes it a great day.",
   "まさかの大逆転。最後に残ったのは、とびきり幸せな一枚。": "What a turnaround! One very happy photo remains.",
-  "大凶かと思ったら…": "Just when you thought it was the worst luck…",
-  "大凶から一転。今日は大逆転大吉！": "An amazing turnaround from terrible luck to great luck!",
-  "大凶……": "Terrible luck…",
-  "……あれ？": "…wait?",
-  "まだ終わっていません": "It's not over yet",
-  "大逆転大吉！": "Surprise great luck!",
-  "特大吉！": "Extra-special luck!",
   "🎬 ムービー保存": "🎬 Save video",
   "スローモーション用の連続コマを準備できませんでした。元動画の処理完了後にもう一度お試しください": "Could not prepare frames for slow motion. Try again after processing the original video.",
   "動画の録画に失敗しました": "Could not record the video.",
@@ -288,7 +273,6 @@
   "ムービー生成中… ": "Generating video… ",
   "ムービーを作成できませんでした": "Could not create the video.",
   "♡ お気に入りに保存": "♡ Save to favorites",
-  "保存中…": "Saving…",
   "✓ 保存しました": "✓ Saved",
   "GIFを指定したフォルダに保存しました。": "GIF saved to the selected folder.",
   "GIFのダウンロードを開始しました。": "GIF download started.",
@@ -296,7 +280,6 @@
   "GIFには同じ元動画のコマが2枚以上必要です。": "A GIF needs at least two frames from the same source video.",
   "GIFを作れませんでした: ": "Could not create GIF: ",
   "画像を読み込めません": "Could not load the image.",
-  "GIF生成が中断されました": "GIF generation was interrupted.",
   "元に戻す": "Undo",
   "お気に入りの削除を取り消す": "Undo removing from favorites",
   "お気に入りから削除": "Remove from favorites",
@@ -335,7 +318,6 @@
   "このブラウザーからのファイル直接共有は利用できません。Android Chromeで開き直してお試しください。": "Direct sharing from this browser is unavailable. Try opening in Android Chrome.",
   "選択したフォルダへ保存しました。LINEからファイルを添付してください。": "Saved to the selected folder. Attach the file from LINE.",
   "ダウンロードを開始しました。LINEからファイルを添付してください。": "Download started. Attach the file from LINE.",
-  "思い出ルーレットおみくじ": "Memory Roulette Fortune",
   "自分の動画から作った思い出ルーレット ": "Memory roulette made from my video ",
   "ブラウザーの共有権限や画面の制限が考えられます。Chromeで開いてお試しください。": "Browser sharing permissions or screen restrictions may be blocking this. Try Chrome.",
   "ファイルを共有先に引き渡せなかった可能性があります。": "The file may not have been delivered to the receiving app.",
@@ -369,9 +351,6 @@
   "動画生成に対応していないブラウザです。": "Video creation is unsupported in this browser.",
   "このブラウザはMP4・WebMの録画に対応していません。": "This browser cannot record MP4 or WebM.",
   "録画中にエラーが発生しました。": "An error occurred while recording.",
-  "結果発表": "The result",
-  "ルーレット抽選中…": "Spinning roulette…",
-  "自分では選ばなかった一枚に出会う": "Discover a moment you would not have chosen",
   "動画データが空です。": "Video data is empty.",
   " ・ 元動画 ": " · Original video ",
   "秒": "seconds",
@@ -425,14 +404,11 @@
   "共有ルーレット": "Shared roulette",
   "結果を見る": "View result",
   "このときの結果です。": "Result from this draw.",
-  "履歴を表示中。写真をタップするとルーレットを再開します": "Viewing history. Tap the photo to restart the roulette."
 });
 
   Object.assign(ENGLISH_EXTRA, {
-  "結果へ戻る": "Back to result",
   "結果に戻る": "Back to result",
   "GIFを閉じる": "Close GIF",
-  "作成したGIF": "Created GIF",
   "画像を閉じる": "Close photo",
   "保存したお気に入り写真": "Saved favorite photo",
   "特別な一瞬": "A special moment",
@@ -440,21 +416,19 @@
   "リプレイする写真がありません": "No photo is available for replay",
   "Canvasを準備できませんでした": "Could not prepare the canvas",
   "このブラウザはムービーの録画形式に対応していません": "This browser does not support the movie recording format",
-  "旧履歴": "Old history",
-  "保存済み動画": "Saved videos",
   "検索条件に合う動画はありません。": "No videos match your search.",
   "保存した動画がありません。新しい動画を選んでください。": "No saved videos. Choose a new video.",
   "GIFにできる過去の動画はありません。旧履歴の1コマだけでは作れません。GIFには2枚以上の保存画像が必要です。": "At least two saved frames are needed to make a GIF. Older one-frame history cannot be used.",
   "過去の動画がありません。新しい動画を選んでください。": "No saved videos. Choose a new video.",
   "1本ずつGIFにします。別の動画のコマは混ぜません。": "Each video becomes a separate GIF. Frames from different videos are not mixed.",
   "選んだ動画のコマを読み込んでいます…": "Loading selected video's frames…",
-  "選択した動画のコマ": "Selected video frames",
   "この動画のコマを読み込めませんでした。別の動画を選んでください。": "Could not load frames from this video. Choose another.",
   "保存した動画の一覧を読み込めませんでした。画面を開き直してください。": "Could not load saved videos. Reopen this page.",
   "動画からGIF用のコマを抽出しています。端末内で処理します…": "Extracting GIF frames on your device…",
   "新しく取り込める動画がありませんでした。保存済みの動画を選ぶか形式を確認してください。": "No new videos could be imported. Choose a saved video or check the file format.",
   "動画を取り込めませんでした: ": "Could not import video: ",
-  "まだ保存した動画はありません。上の「新しい動画からルーレットを作る」から追加してください。": "No saved videos yet. Add one using Create from a new video above.",
+  "まだ保存した動画はありません。ホームの「新しい動画から作る」から追加してください。": "No saved videos yet. Add one using Create from a new video on the home screen.",
+  "GIFに使える保存済みの動画がありません。新しい動画を選んでください。": "No saved videos are available for a GIF. Choose a new video.",
   "動画がありません": "No videos",
   "動画が選択されていません": "No videos selected",
   "まだ保存した動画はありません": "No saved videos yet",
@@ -463,10 +437,7 @@
   "よく遊んだ動画": "Most played videos",
   "管理を終了": "Finish managing",
   "削除したい動画の × を押してください。ルーレット用の選択は一時停止しています。": "Tap × on the video to remove it. Roulette selection is temporarily disabled.",
-  "前回中断した動画のシーン分析を自動再開しています…": "Automatically resuming interrupted scene analysis…",
   "前回中断した動画の分析を再開しました。仕上げ処理を続けています。": "Video analysis resumed. Finishing processing…",
-  "保存できる一瞬を見つけられませんでした": "No usable moments found",
-  "デッキの保存容量が上限に達しています": "The saved deck has reached its storage limit",
   "保存データを管理": "Manage saved data",
   "管理を閉じる": "Close management",
   "保存済み動画 ": "Saved videos: ",
@@ -475,7 +446,6 @@
   "処理中の一時動画 ": "Temporary video: ",
   "このブラウザでは詳細情報を取得できません。": "Storage details are unavailable in this browser.",
   "同じサイト由来の保存領域：": "Same-site storage: ",
-  "保存保護：": "Persistent storage: ",
   "有効": "Enabled",
   "通常": "Standard",
   "内訳：": "Breakdown: ",
@@ -485,7 +455,6 @@
   "選択済み": "Selected",
   "選択する": "Select",
   "検索条件に合う動画がありません。": "No matching videos.",
-  "元動画": "Source video",
   "思い出ルーレットおみくじ バックアップ": "Memory Roulette fortune backup",
   "バックアップする思い出デッキがありません。": "There is no saved deck to back up.",
   "バックアップを書き出しています… ": "Exporting backup… ",
@@ -563,7 +532,6 @@
   "選択した動画のコマ": "Selected video frames",
   "保存した一瞬": "Saved moment",
   "シーン分析未完了": "Scene analysis incomplete",
-  "この一枚をゆっくり表示します": "Showing this photo slowly",
   "選んだ動画": "Selected videos",
   "保存した動画の数": "Number of saved videos",
   "0個のスタンプ": "0 stamps",
@@ -631,6 +599,20 @@
     "この端末のアプリデータを完全初期化しています": "Resetting app data on this device",
     "履歴・保存データ・設定・キャッシュを削除しています…": "Deleting history, saved data, settings, and caches…",
     "完全初期化しました。最新版を開きます。": "Reset complete. Opening the latest version.",
+    "完全初期化しました。再接続してからアプリを開いてください。": "Reset complete. Reconnect before opening the app.",
+    "完全初期化を完了できませんでした。再試行してください。": "The reset could not be completed. Please try again.",
+    "別タブでアプリを開いている場合は閉じて、再試行してください。": "Close other tabs running this app, then try again.",
+    "再試行": "Try again",
+    "思い出ルーレットを開く": "Open Memory Roulette",
+    "保存するデータがありません。": "There is no file to save.",
+    "共有シートを開きました。": "Opened the system share sheet.",
+    "ファイルを開いて保存": "Open the file to save it",
+    "表示されたリンクからファイルを開いて保存してください。": "Open the file using the link to save it.",
+    "ムービーができました。保存を押してください。": "The movie is ready. Tap Save.",
+    "↓ ムービーを保存": "↓ Save movie",
+    "録画の終了を確認できませんでした。": "The recording could not finish.",
+    "GIFの画像または表示間隔が不正です": "The GIF images or frame delay are invalid.",
+    "GIF生成が中断されました": "GIF generation was cancelled.",
     "ほぼ初期化しました。別タブでアプリを開いている場合は閉じて、もう一度このページを開いてください。": "Most data has been reset. Close other tabs running the app, then open this page again.",
     "初期化処理を続行しました。最新版を開きます。": "Reset attempted. Opening the latest version.",
     "この端末の「思い出ルーレットおみくじ」の思い出デッキ・保存済みルーレット・お気に入り・LAB設定・キャッシュをすべて削除します。元に戻せません。完全初期化しますか？": "Reset Memory Roulette Fortune on this device? This permanently deletes your deck, saved roulettes, favorites, Lab settings, and caches.",
@@ -873,7 +855,7 @@
         }
       }
     }
-    return translated===trimmed ? value : value.replace(trimmed, translated);
+    return translated===trimmed ? value : value.replace(trimmed, () => translated);
   }
   function excluded(element) {
     return !!element?.closest('script,style,svg,textarea,option[data-no-i18n],[data-no-i18n],[contenteditable],.user-content');
@@ -934,8 +916,8 @@
       ? t(document.body.dataset.i18nTitle) : t('思い出ルーレット')+' · '+t('おみくじ');
     const manifest=document.querySelector('link[rel="manifest"]');
     if (manifest) {
-      const desired=language==='ja'?'./manifest.webmanifest?v=1.3.0-release-20261109':
-        './manifest.intl.webmanifest?v=1.3.0-release-20261109';
+      const desired=language==='ja'?'./manifest.webmanifest?v=audit-offline-media-20261202':
+        './manifest.intl.webmanifest?v=audit-offline-media-20261202';
       if (manifest.getAttribute('href')!==desired) manifest.setAttribute('href',desired);
     }
     const labels=LABELS[language];

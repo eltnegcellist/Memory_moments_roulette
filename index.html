@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#fff7ef">
 <meta name="description" content="写真には残さなかった一瞬まで、動画には残っています。自分では選ばなかった一枚に偶然出会い、おみくじと一緒に楽しむWebアプリです。">
 <meta property="og:type" content="website">
@@ -17,14 +17,14 @@
 <meta name="twitter:image" content="https://eltnegcellist.github.io/Memory_moments_roulette/icons/memory-roulette-omikuji.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<link rel="manifest" href="./manifest.webmanifest?v=1.3.0-release-20261109">
-<link rel="apple-touch-icon" href="./icons/memory-roulette-omikuji.png?v=1.3.0-release-20261109">
-<link rel="icon" href="./icons/memory-roulette-omikuji.png?v=1.3.0-release-20261109" type="image/png">
+<link rel="manifest" href="./manifest.webmanifest?v=audit-offline-media-20261202">
+<link rel="apple-touch-icon" href="./icons/memory-roulette-omikuji.png?v=memorybrand3">
+<link rel="icon" href="./icons/memory-roulette-omikuji.png?v=memorybrand3" type="image/png">
 <title>思い出ルーレットおみくじ</title>
-<link rel="stylesheet" href="./style.css?v=photo-wheel-20261117-e">
+<link rel="stylesheet" href="./style.css?v=audit-settings-20261202">
 <link rel="stylesheet" href="./deluxe.css?v=1.3.0-release-20261109">
-<link rel="stylesheet" href="./features.css?v=1.3.0-release-20261109">
-<link rel="stylesheet" href="./share-studio.css?v=1.3.0-release-20261109">
+<link rel="stylesheet" href="./features.css?v=audit-settings-20261202">
+<link rel="stylesheet" href="./share-studio.css?v=audit-settings-20261202">
 <style>
 body:not(.show-score-details) .scoreChip,
 body:not(.show-score-details) .scoreDetails,
@@ -143,9 +143,10 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
 </style>
 </head>
 <body data-app-view="home">
+<p id="deckGlobalNotice" class="note deckNotice" role="status"></p>
 <div class="wrap">
 <header class="hero" data-app-view="home">
-  <div class="heroMark" aria-hidden="true"><img src="./icons/memory-roulette-omikuji.png?v=1.3.0-release-20261109" alt=""></div>
+  <div class="heroMark" aria-hidden="true"><img src="./icons/memory-roulette-omikuji.png?v=memorybrand3" alt=""></div>
   <div class="heroText">
     <div class="heroTopline"><span class="eyebrow">MEMORY MOMENTS</span><span class="versionBadge" id="labSettingsTrigger" data-lab-trigger title="5回タップでラボ設定">v1.3.0</span></div>
     <h1><span class="titlePart">思い出ルーレット</span><span class="titlePart">おみくじ</span></h1>
@@ -343,7 +344,7 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
 <section id="playSection" class="card appView" data-app-view="play">
   <div class="viewTopbar"><button id="backBtn" class="viewBack" type="button">← 戻る</button><span>ルーレット</span></div>
   <div class="step">PLAY</div>
-  <div class="playShell"><div id="stage"><img id="playImage" alt=""><button id="photoWheel" type="button" tabindex="-1" hidden></button><div id="fortuneBadge"></div><div id="resultCard"><div id="resultHead">きょうの運勢</div><div id="resultText"></div><div id="message"></div></div><div id="rouletteBadge">タップでストップ</div></div></div>
+  <div class="playShell"><div id="stage"><button id="classicRouletteAction" type="button" aria-label="もう一度回す" hidden><img id="playImage" alt=""></button><button id="photoWheel" type="button" tabindex="-1" hidden></button><div id="fortuneBadge"></div><div id="resultCard"><div id="resultHead">きょうの運勢</div><div id="resultText"></div><div id="message"></div></div><div id="rouletteBadge">タップでストップ</div></div></div>
   <button id="photoWheelAction" class="primary" type="button" hidden></button>
   <div id="tapHint">画像をタップすると止まります</div>
   <button id="shareOpenFromPlay" class="primary" type="button" style="margin-top:12px;width:100%">⇧ このルーレットを共有する</button>
@@ -583,7 +584,7 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
       <span><b>通常ルーレットにする</b><span class="note">ONにすると運勢を付けず、「どの一瞬で止まるか」だけを楽しみます。豪華演出も自動でOFFになります。</span></span>
       <input id="plainMode" type="checkbox">
     </label>
-    <label class="settingsItem">
+    <label class="settingsItem" hidden>
       <span><b>運勢サンプルを表示する</b><span class="note">候補確認画面に運勢のサンプルを表示します。実際の運勢はSTOPしたときに写真とは独立して抽選します。</span></span>
       <input id="showFortunes" type="checkbox">
     </label>
@@ -603,7 +604,7 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
             <span>実験・確認用の設定です</span>
           </div>
         </div>
-        <label class="labSettingsItem">
+        <label class="labSettingsItem" hidden>
           <span><b>特徴度を表示する</b><span class="note">初期値はOFFです。写真の良し悪しではなく、動画内での「くっきり・珍しさ・変化」の違いを見る補助値です。</span></span>
           <input id="showScores" type="checkbox">
         </label>
@@ -763,17 +764,17 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
 <video id="video" playsinline muted preload="metadata" style="display:none"></video><canvas id="captureCanvas" style="display:none"></canvas><canvas id="smallCanvas" width="28" height="28" style="display:none"></canvas>
 </div>
 <div id="bigOverlay"><div id="bigText">大吉！</div></div>
-<script src="./i18n.js?v=english-ui-audit-20261120" defer></script>
-<script src="./navigation.js?v=1.3.0-release-20261109" defer></script>
-<script src="./app.js?v=english-ui-audit-20261120" defer></script>
+<script src="./i18n.js?v=audit-experiment-20261202" defer></script>
+<script src="./navigation.js?v=audit-settings-20261202" defer></script>
+<script src="./app.js?v=audit-experiment-20261202" defer></script>
 <script src="./wheel.js?v=photo-wheel-20261117-e" defer></script>
-<script src="./deck.js?v=english-ui-audit-20261120" defer></script>
+<script src="./deck.js?v=audit-settings-20261202" defer></script>
 <script src="./deluxe.js?v=fortune-l10n-20261120-b" defer></script>
-<script src="./mp4-duration-fix.js?v=1.3.0-release-20261109" defer></script>
-<script src="./media-save.js?v=english-ui-audit-20261120" defer></script>
-<script src="./features.js?v=english-ui-audit-20261120" defer></script>
-<script src="./shared-html-i18n.js?v=english-ui-audit-20261120" defer></script>
-<script src="./share-studio.js?v=english-ui-audit-20261120" defer></script>
+<script src="./mp4-duration-fix.js?v=audit-offline-media-20261202" defer></script>
+<script src="./media-save.js?v=audit-offline-media-20261202" defer></script>
+<script src="./features.js?v=audit-settings-20261202" defer></script>
+<script src="./shared-html-i18n.js?v=audit-offline-media-20261202" defer></script>
+<script src="./share-studio.js?v=audit-settings-20261202" defer></script>
 <script src="./hidden-settings.js?v=1.3.0-release-20261109" defer></script>
 <script>
 (()=>{
@@ -805,6 +806,7 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
   let previousFocus=null;
   let demoIndex=0;
   let demoTimer=null;
+  let restartTimer=null;
   let demoPaused=false;
   const tickDemo=()=>{
     if(!demoFace||demoPaused)return;
@@ -815,14 +817,17 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
     demoFace.classList.add('swap');
   };
   const startDemo=()=>{
-    clearInterval(demoTimer);
+    stopDemo();
     demoPaused=false;
+    demo?.classList.remove('stopped');
     if(demoLabel)demoLabel.textContent='タップでストップ';
     demoTimer=setInterval(tickDemo,430);
   };
   const stopDemo=()=>{
     clearInterval(demoTimer);
+    clearTimeout(restartTimer);
     demoTimer=null;
+    restartTimer=null;
   };
   const show=()=>{
     if(!modal)return;
@@ -850,7 +855,8 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
     stopDemo();
     demo.classList.add('stopped');
     if(demoLabel)demoLabel.textContent='この瞬間！';
-    setTimeout(()=>{
+    restartTimer=setTimeout(()=>{
+      restartTimer=null;
       demo.classList.remove('stopped');
       if(modal?.classList.contains('show'))startDemo();
     },1300);
@@ -859,7 +865,16 @@ body:not(.advancedShareEnabled) .shareAdvancedOnly{display:none!important}
   close?.addEventListener('click',hide);
   done?.addEventListener('click',hide);
   modal?.addEventListener('click',e=>{if(e.target===modal)hide();});
-  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&modal?.classList.contains('show'))hide();});
+  document.addEventListener('keydown',e=>{
+    if(!modal?.classList.contains('show'))return;
+    if(e.key==='Escape'){e.preventDefault();hide();return;}
+    if(e.key!=='Tab')return;
+    const first=close,last=done;
+    if(!modal.contains(document.activeElement)||document.activeElement===(e.shiftKey?first:last)){
+      e.preventDefault();
+      (e.shiftKey?last:first)?.focus();
+    }
+  });
 })();
 </script>
 

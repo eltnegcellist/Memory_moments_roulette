@@ -13,18 +13,18 @@
     },
     {
       "path": "app.js",
-      "bytes": 44436,
-      "sha256": "ee192fae64dae0a654f8576c30949e4c1c46320db6efd7375780b59c29354542"
+      "bytes": 51979,
+      "sha256": "ae8f15ae0830023682afc73bdd54479ec94450b6a26277cfcb91676c157a4c55"
     },
     {
       "path": "build-cloudflare-pages.py",
-      "bytes": 3290,
-      "sha256": "834b3127df4fb539b30a2170cd4d64cdfb345ada46fbe873e1b0bf30530beb70"
+      "bytes": 3871,
+      "sha256": "387275442db41c5a483964e1b45aa64a9aa258dd9222560cae8eb7e687485a97"
     },
     {
       "path": "deck.js",
-      "bytes": 97091,
-      "sha256": "b53eb4cdf5cfcc06bcb7e7a56c87631b23039287d0277f6cea508a30758bc6d5"
+      "bytes": 134815,
+      "sha256": "04d7ca94631d3b44bae0baba9ebd460b2e57aa66e670e3565d6f40a58b00b326"
     },
     {
       "path": "deluxe.css",
@@ -33,18 +33,18 @@
     },
     {
       "path": "deluxe.js",
-      "bytes": 14146,
-      "sha256": "8c66dd3c0b98ee73b51501d1ad714cbeaa7890442f4dc3057fee5e238df9b82d"
+      "bytes": 14233,
+      "sha256": "f360d313eb48a55500df4f2336e187a9a450dcd5d86c10975b756b0dfa1727a4"
     },
     {
       "path": "features.css",
-      "bytes": 32672,
-      "sha256": "3e877e1bf2dae1e9099fd5297b08d8b152ba388fdb80eb4f532c4e12ff49b7e2"
+      "bytes": 33405,
+      "sha256": "a69a70e1c374d417a75df48880a68821570e285972f2f187ea0d917df14ef606"
     },
     {
       "path": "features.js",
-      "bytes": 111454,
-      "sha256": "0670c91940e258dafb275c704ebc1c0dfd4c301e0358eb201a20af2e606b238d"
+      "bytes": 121246,
+      "sha256": "65db6f0092d3ae51ad5fe0236e5182834cfd8a79f16e0cbd307eb89e885400f7"
     },
     {
       "path": "hidden-settings.js",
@@ -53,8 +53,8 @@
     },
     {
       "path": "i18n.js",
-      "bytes": 92012,
-      "sha256": "195e91f820242d5dbd7bc16e812e790783b29c2d4f6ec5b5c5aacd317516a240"
+      "bytes": 90992,
+      "sha256": "ff20a6394114d3d1e21eb8798329c8510505001c8adb1971987295c4c86685ea"
     },
     {
       "path": "icons/memory-roulette-omikuji.png",
@@ -63,68 +63,68 @@
     },
     {
       "path": "index.html",
-      "bytes": 57938,
-      "sha256": "24745199e6e09841f10afadaca454754fc47fa975fda6a544d3c9f072462e306"
+      "bytes": 58512,
+      "sha256": "c90719f18865f946f983da37d18674a8a45025574615f67b148c8919a1a8f156"
     },
     {
       "path": "manifest.intl.webmanifest",
       "bytes": 383,
-      "sha256": "03174bf2f0f204ebff3f8060afc7de9615965d3e6fc8c572a76c1f5de722f9ca"
+      "sha256": "b1b3e890239447ed655fe2f3629225b48c9682d4fdf9820b9145761cc1a87421"
     },
     {
       "path": "manifest.webmanifest",
       "bytes": 401,
-      "sha256": "fa771de1916d0858a75c28f5ec9afa05f26ed7251b0474ee22960c114c55e0c4"
+      "sha256": "75a22e3e59c817bbbd8c3bde80815547102c5235d57437036ef146cad69115a4"
     },
     {
       "path": "media-save.js",
-      "bytes": 3155,
-      "sha256": "8b189bd132f7e35586d39d7b98e757bf08b1f9ec60fd100de2572aacc884ac90"
+      "bytes": 5171,
+      "sha256": "77a480b47defd57888f21308e66b3aa98c98ded09d1df10cf4f0275de098aa51"
     },
     {
       "path": "mp4-duration-fix.js",
-      "bytes": 7216,
-      "sha256": "4af12f1202987c0bbf20781b407a097e896dc6e92a0beb9d5ac83a4436b19f1a"
+      "bytes": 9488,
+      "sha256": "b46c240be1c1c52a121947fbcef1bea4a905830543db3a4c7378d5d887744288"
     },
     {
       "path": "navigation.js",
-      "bytes": 4830,
-      "sha256": "22cfb7359f10a687585837b58803b90518a7e420f4433b49bf2e08f650f781d3"
+      "bytes": 5339,
+      "sha256": "f94c21b8e752a23671b96641cb57f572b684032277898d74e345c302e904884b"
     },
     {
       "path": "reset.html",
-      "bytes": 3693,
-      "sha256": "b59b4ca2e8e2a09b5cedb126b7714a625b6e810e77127d7139e5b266de2ff51e"
+      "bytes": 6357,
+      "sha256": "e43e0845f17cbf68e3615c4408174366368e500a8bf5f99e36496e0f175c553e"
     },
     {
       "path": "share-studio.css",
-      "bytes": 9050,
-      "sha256": "bc13ed964216d5e84d8a72650b351dce3112ccce7b16a142c0ef85721e4b4619"
+      "bytes": 9255,
+      "sha256": "1ee6d72ee618ed46c0ecc434a95c36555ff8fa5f4c4e2fc24a384f40ffc35a0d"
     },
     {
       "path": "share-studio.js",
-      "bytes": 56102,
-      "sha256": "95f084969342bce3c15c15a1fb038b30046cd858781a4afbdf167d579f0a7ec0"
+      "bytes": 60653,
+      "sha256": "9cf45f606fd182f392746bfcfdd6310f223f8b1a6212fb8678b4806faf03349e"
     },
     {
       "path": "shared-html-i18n.js",
-      "bytes": 7080,
-      "sha256": "bf2b8c6a530cef4764d5283ae297b045c05b86a31c604df08fd00c8ce08153c6"
+      "bytes": 8356,
+      "sha256": "87f0aa4bef08d5acc959501ddd70dc052fb3fdd16dde3cfee21a3af5b0f78326"
     },
     {
       "path": "style.css",
-      "bytes": 106476,
-      "sha256": "21a0216f92be74e474279122a6d5b2c55fdc736b83c0abe738870335ad3a339d"
+      "bytes": 107427,
+      "sha256": "9aec4c08b27898559156468a46565580527872f5ccb3be1c03310d6a232358e2"
     },
     {
       "path": "sw.js",
-      "bytes": 1577,
-      "sha256": "8d86e977324071249c4ee38751f3cb6e77aaa9f07a28db21fbfbf7352803726d"
+      "bytes": 4264,
+      "sha256": "7a01ca28e8ca4b4c1809143cde2828a3429cdc2638d79356c9ca206b5c318798"
     },
     {
       "path": "wheel.js",
-      "bytes": 13601,
-      "sha256": "25f846a69102785cb46049ead14899a1ee2f14c977e383113cab32e208a73aee"
+      "bytes": 15080,
+      "sha256": "31c5ae1fdd04fc2da08fbc3ac7df66033ff50a8062fbf06cf554d8e2a51ebeae"
     }
   ]
 }

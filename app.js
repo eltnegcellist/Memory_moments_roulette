@@ -1,8 +1,10 @@
 const FORTUNE_ICONS={"大大吉":"🎊","大吉":"🌟","中吉":"✨","小吉":"🍀","吉":"🎈","末吉":"🌸","凶":"☁️","大凶":"⚡","特大吉":"🎊"};
 const FORTUNE_COLORS={"大大吉":"#9f003f","大吉":"#b40000","中吉":"#b85d00","小吉":"#28752c","吉":"#754600","末吉":"#8b5f00","凶":"#56616c","大凶":"#4b2b7f","特大吉":"#9a5b00"};
 const FORTUNE_MESSAGES={"大大吉":"特別な運勢。思いがけない一瞬との出会いまで、今日のおみくじの結果です。","大吉":"今日は特別ないい日。笑顔で過ごすとさらに運気アップ！","中吉":"いい流れの日。落ち着いて進めばいいことがありそう。","小吉":"小さな幸せを見つけられる日。やさしい気持ちで。","吉":"安定したいい日。いつも通りがいちばんの近道です。","末吉":"これからじわっと上向き。あせらずゆっくりいこう。","凶":"今日は慎重めで。無理せず、のんびりが吉です。","大凶":"ひと休みの日。深呼吸して、気楽にいきましょう。","特大吉":"特別な運勢。思いがけない一瞬との出会いまで、今日のおみくじの結果です。"};
+const resultTextSources=new WeakMap();
 function setLocalizedResultText(element,source){
   if(!element)return;
+  resultTextSources.set(element,String(source??''));
   if(window.MemoryI18n?.setText)window.MemoryI18n.setText(element,source);
   else element.textContent=String(source??'');
 }
@@ -18,10 +20,12 @@ const fileInput=$("fileInput"), frameCountEl=$("frameCount"), plainModeEl=$("pla
 const video=$("video"), captureCanvas=$("captureCanvas"), smallCanvas=$("smallCanvas"), ctx=captureCanvas.getContext("2d",{willReadFrequently:true}), sctx=smallCanvas.getContext("2d",{willReadFrequently:true});
 const playSection=$("playSection"), stage=$("stage"), playImage=$("playImage"), fortuneBadge=$("fortuneBadge"), resultCard=$("resultCard"), resultText=$("resultText"), message=$("message"), rouletteBadge=$("rouletteBadge"), tapHint=$("tapHint");
 const bigOverlay=$("bigOverlay");
+const classicRouletteAction=$('classicRouletteAction');
 let objectUrl=null, lastFile=null, currentSourceKey=null, selectedFrames=[], selectedFortunes=[], selectedAppealDetails=[], currentCreation=null, activeCreation=null, running=false, timer=null, currentIndex=0, primed=false;
 const rouletteDisplayEl=$('rouletteDisplay');
-const PUBLIC_SETTINGS_KEY='memory-roulette-settings-v1';
+const PUBLIC_SETTINGS_KEY=appStorageName('memory-roulette-settings-v1');
 let publicSettingsChanged=false;
+let restoringPublicSettings=false;
 let publicSettingsWrites=Promise.resolve();
 function applyPublicSettings(data){
   const frame=String(data.frameCount||'auto');
@@ -35,7 +39,14 @@ function loadPublicSettings(){
   try{data=JSON.parse(localStorage.getItem(PUBLIC_SETTINGS_KEY)||'{}')||{};}catch(e){}
   applyPublicSettings(data);
 }
+function cachePublicSettings(data){
+  try{
+    const encoded=JSON.stringify(data);
+    if(localStorage.getItem(PUBLIC_SETTINGS_KEY)!==encoded)localStorage.setItem(PUBLIC_SETTINGS_KEY,encoded);
+  }catch(e){}
+}
 function savePublicSettings(){
+  if(restoringPublicSettings)return;
   publicSettingsChanged=true;
   const data={
     frameCount:frameCountEl.value||'auto',
@@ -43,17 +54,22 @@ function savePublicSettings(){
     rouletteDisplay:rouletteDisplayEl.value,
     showFortunes:!!showFortunesEl?.checked
   };
-  try{
-    localStorage.setItem(PUBLIC_SETTINGS_KEY,JSON.stringify(data));
-  }catch(e){}
+  cachePublicSettings(data);
   // Android Chrome may lose recent localStorage writes when force-stopped.
   // Keep a transaction-backed copy with the deck metadata as well.
   publicSettingsWrites=publicSettingsWrites.then(async()=>{
     const db=await openDB();
     await new Promise((resolve,reject)=>{
       const tx=db.transaction('deckMeta','readwrite',{durability:'strict'});
-      tx.objectStore('deckMeta').put({key:'publicSettings',value:data,updatedAt:Date.now()});
-      tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+      const store=tx.objectStore('deckMeta');
+      const request=store.get('publicSettings');
+      request.onsuccess=()=>{
+        const old=request.result?.value;
+        if(!old||Object.keys(data).some(key=>old[key]!==data[key])){
+          store.put({key:'publicSettings',value:data,updatedAt:Date.now()});
+        }
+      };
+      tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
     });
   }).catch(err=>console.warn('settings persistence failed',err));
   window.__memorySettingsSavePromise=publicSettingsWrites;
@@ -67,9 +83,12 @@ async function restoreDurablePublicSettings(){
     });
     if(saved&&!publicSettingsChanged){
       applyPublicSettings(saved);
-      try{localStorage.setItem(PUBLIC_SETTINGS_KEY,JSON.stringify(saved));}catch(e){}
-      plainModeEl.dispatchEvent(new Event('change',{bubbles:true}));
-      showFortunesEl?.dispatchEvent(new Event('change',{bubbles:true}));
+      cachePublicSettings(saved);
+      restoringPublicSettings=true;
+      try{
+        plainModeEl.dispatchEvent(new Event('change',{bubbles:true}));
+        showFortunesEl?.dispatchEvent(new Event('change',{bubbles:true}));
+      }finally{restoringPublicSettings=false;}
     }else if(!saved&&!publicSettingsChanged&&localStorage.getItem(PUBLIC_SETTINGS_KEY)){
       savePublicSettings();
     }
@@ -92,7 +111,7 @@ function once(target,event,timeout=6000){return new Promise((resolve,reject)=>{l
 async function loadVideo(file){ if(objectUrl) URL.revokeObjectURL(objectUrl); currentSourceKey=sourceKeyFor(file); objectUrl=URL.createObjectURL(file); video.src=objectUrl; video.load(); if(video.readyState<1) await once(video,'loadedmetadata',10000); if(!isFinite(video.duration)||video.duration<=0) throw new Error('動画の長さを取得できません'); }
 async function seekTo(t){ const safe=Math.max(0,Math.min(video.duration-.04,t)); if(Math.abs(video.currentTime-safe)>.02){ video.currentTime=safe; try{await once(video,'seeked',6000)}catch(e){} } await new Promise(r=>setTimeout(r,35)); }
 function setupCanvas(){ const maxW=420, scale=Math.min(1,maxW/video.videoWidth); captureCanvas.width=Math.max(2,Math.round(video.videoWidth*scale)); captureCanvas.height=Math.max(2,Math.round(video.videoHeight*scale)); }
-function descriptorAndQuality(){ const w=captureCanvas.width,h=captureCanvas.height,cw=Math.round(w*.68),ch=Math.round(h*.68); const sx=Math.round((w-cw)/2),sy=Math.round((h-ch)/2); sctx.drawImage(captureCanvas,sx,sy,cw,ch,0,0,28,28); const d=sctx.getImageData(0,0,28,28).data, gray=new Float32Array(784); let mean=0,sharp=0; for(let i=0,p=0;i<d.length;i+=4,p++){const g=d[i]*.299+d[i+1]*.587+d[i+2]*.114; gray[p]=g; mean+=g;} mean/=gray.length; for(let y=1;y<27;y++)for(let x=1;x<27;x++){const p=y*28+x,g=gray[p]; sharp+=Math.abs(g-gray[p-1])+Math.abs(g-gray[p-28]);} sharp/=(26*26*2); const exposure=1-Math.min(1,Math.abs(mean-128)/128); return {desc:Array.from(gray),sharp,quality:sharp*.8+exposure*18}; }
+function descriptorAndQuality(sourceCanvas=captureCanvas,smallContext=sctx){ const w=sourceCanvas.width,h=sourceCanvas.height,cw=Math.round(w*.68),ch=Math.round(h*.68); const sx=Math.round((w-cw)/2),sy=Math.round((h-ch)/2); smallContext.drawImage(sourceCanvas,sx,sy,cw,ch,0,0,28,28); const d=smallContext.getImageData(0,0,28,28).data, gray=new Float32Array(784); let mean=0,sharp=0; for(let i=0,p=0;i<d.length;i+=4,p++){const g=d[i]*.299+d[i+1]*.587+d[i+2]*.114; gray[p]=g; mean+=g;} mean/=gray.length; for(let y=1;y<27;y++)for(let x=1;x<27;x++){const p=y*28+x,g=gray[p]; sharp+=Math.abs(g-gray[p-1])+Math.abs(g-gray[p-28]);} sharp/=(26*26*2); const exposure=1-Math.min(1,Math.abs(mean-128)/128); return {desc:Array.from(gray),sharp,quality:sharp*.8+exposure*18}; }
 function dist(a,b){ let s=0; for(let i=0;i<a.length;i++){const d=a[i]-b[i]; s+=d*d;} return Math.sqrt(s/a.length); }
 async function captureCandidate(time){ await seekTo(time); ctx.drawImage(video,0,0,captureCanvas.width,captureCanvas.height); const q=descriptorAndQuality(); return {time,dataUrl:captureCanvas.toDataURL('image/jpeg',.84),...q}; }
 function chooseDiverse(list,n){ if(list.length<=n) return list.slice().sort((a,b)=>a.time-b.time); const ranked=[...list].sort((a,b)=>b.quality-a.quality), chosen=[ranked[0]], rem=list.filter(x=>x!==ranked[0]); while(chosen.length<n&&rem.length){ let bi=0,bs=-1e9; for(let i=0;i<rem.length;i++){ let md=1e9; for(const s of chosen) md=Math.min(md,dist(rem[i].desc,s.desc)); const score=md*1.7+rem[i].quality*.28; if(score>bs){bs=score;bi=i;} } chosen.push(rem.splice(bi,1)[0]); } return chosen.sort((a,b)=>a.time-b.time); }
@@ -154,11 +173,16 @@ async function assignFortunes(frames){
 selectedAppealDetails=computeAppealDetails(frames);
 return frames.map(()=>drawFortune());
 }
+let legacyExtractionActive=false;
 async function extractFromCurrentFile(){
+if(legacyExtractionActive)return;
 const file=fileInput.files?.[0] || lastFile; if(!file) return; lastFile=file;
+legacyExtractionActive=true;
 progressWrap.style.display='block'; previewSection.classList.remove('has-content'); previewSection.style.display='none'; progressBar.style.width='2%'; progressText.textContent='動画を読み込んでいます...';
 try{
-await loadVideo(file); setupCanvas();
+await loadVideo(file);
+if(!(video.videoWidth>0&&video.videoHeight>0))throw new Error('動画のサイズを取得できません');
+setupCanvas();
 const manualTarget=manualTargetCount();
 const sampleHint=manualTarget||28;
 const sampleCount=Math.min(90, Math.max(sampleHint*4, Math.ceil(video.duration*3)));
@@ -180,6 +204,7 @@ if(selectedFrames.length){
   preparePlay(currentCreation);
 }
 }catch(e){ console.error(e); progressText.textContent='動画を処理できませんでした'; alert('動画を処理できませんでした: '+e.message); }
+finally{legacyExtractionActive=false;}
 }
 function renderGrid(){
 grid.innerHTML='';
@@ -192,12 +217,66 @@ grid.appendChild(d);
 });
 }
 function makeCreation(){ const mode=modeName(); const id=currentCreation?.id || ('r'+Date.now()+Math.random().toString(36).slice(2,8)); return { id, title: currentCreation?.title || autoTitle(mode), createdAt: currentCreation?.createdAt || Date.now(), updatedAt: Date.now(), sourceKey: currentSourceKey, mode, frames: selectedFrames.map(f=>f.dataUrl), fortunes: mode==='omikuji' ? selectedFortunes.slice() : [], times: selectedFrames.map(f=>f.time), appeal: mode==='omikuji' ? selectedAppealDetails.map(x=>({score:x.score,clarityScore:x.clarityScore,rarityScore:x.rarityScore,changeScore:x.changeScore})) : [] }; }
-const DBNAME='babyExpressionRouletteDB', STORE='creations';
-const LAST_ROULETTE_KEY='memory-moments-last-roulette-v1';
+const DBNAME=appStorageName('babyExpressionRouletteDB'), STORE='creations';
+const LAST_ROULETTE_KEY=appStorageName('memory-moments-last-roulette-v1');
+function isRouletteExperiment(){
+  return typeof document!=='undefined'&&document.body?.hasAttribute('data-roulette-experiment');
+}
+function appStorageName(name){return isRouletteExperiment()?name+'-experiment':name;}
 const receivedDrawStates=new WeakMap();
 const receivedDrawKey=id=>'receivedDrawState:'+id;
-function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(DBNAME,3);r.onupgradeneeded=()=>{
-  const db=r.result;
+// Reuse one connection (including an in-flight open) per database/version.
+const managedDatabases=new Map();
+function openManagedDatabase(name,version,upgrade,onInvalidate){
+  const key=name+':'+version;
+  const existing=managedDatabases.get(key);
+  if(existing){
+    if(!existing.db)return existing.promise;
+    try{
+      // Safari can silently invalidate a cached connection while suspended.
+      // A readonly transaction probes the connection without changing data.
+      existing.db.transaction(existing.db.objectStoreNames[0],'readonly');
+      return existing.promise;
+    }catch(error){
+      if(error?.name!=='InvalidStateError')return Promise.reject(error);
+      managedDatabases.delete(key);
+      existing.db.close();
+      onInvalidate?.();
+    }
+  }
+  const entry={};
+  managedDatabases.set(key,entry);
+  const forget=()=>{if(managedDatabases.get(key)===entry)managedDatabases.delete(key);};
+  entry.promise=new Promise((resolve,reject)=>{
+    let request,abandoned=false;
+    const fail=error=>{abandoned=true;forget();reject(error);};
+    try{request=indexedDB.open(name,version);}
+    catch(error){fail(error);return;}
+    request.onblocked=()=>fail(new Error('別のタブでデータベースが使用中です。閉じて再試行してください。'));
+    request.onerror=()=>fail(request.error||new Error('IndexedDB open failed'));
+    request.onupgradeneeded=()=>{
+      // A previously rejected blocked request may be resumed by the browser.
+      if(abandoned){request.transaction.abort();return;}
+      upgrade(request.result);
+    };
+    request.onsuccess=()=>{
+      const db=request.result;
+      if(abandoned){db.close();return;}
+      const invalidate=()=>{forget();onInvalidate?.();};
+      db.onversionchange=()=>{db.close();invalidate();};
+      db.onclose=invalidate;
+      entry.db=db;
+      resolve(db);
+    };
+  });
+  return entry.promise;
+}
+function openFavoriteDB(){
+  return openManagedDatabase(appStorageName('babyExpressionRouletteLabDB'),1,db=>{
+    if(!db.objectStoreNames.contains('dailyPhotos'))db.createObjectStore('dailyPhotos',{keyPath:'id'});
+  },()=>window.__memoryInvalidateFavoriteBytes?.());
+}
+function openDB(){return openManagedDatabase(DBNAME,3,db=>{
   if(!db.objectStoreNames.contains(STORE))db.createObjectStore(STORE,{keyPath:'id'});
   if(!db.objectStoreNames.contains('deckSources')){
     const s=db.createObjectStore('deckSources',{keyPath:'id'});
@@ -209,8 +288,24 @@ function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(D
   }
   if(!db.objectStoreNames.contains('deckMeta'))db.createObjectStore('deckMeta',{keyPath:'key'});
   if(!db.objectStoreNames.contains('deckReplays'))db.createObjectStore('deckReplays',{keyPath:'id'});
-};r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
-async function rawDbPut(x){const db=await openDB();return new Promise((res,rej)=>{const tx=db.transaction(STORE,'readwrite');tx.objectStore(STORE).put(x);tx.oncomplete=res;tx.onerror=()=>rej(tx.error)})}
+})}
+async function rawDbPut(x,preserveHistory=false){
+  const db=await openDB();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(STORE,'readwrite');
+    const store=tx.objectStore(STORE);
+    if(preserveHistory){
+      const request=store.get(x.id);
+      request.onsuccess=()=>{
+        const saved=request.result;
+        store.put(saved?{...x,drawHistory:saved.drawHistory}:x);
+      };
+    }else store.put(x);
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
+  });
+}
 function serializeCreationForStorage(x){
   if(!x||x.storageFormat!=='deck-ref-v1'||!Array.isArray(x.deckCandidateIds)||!x.deckCandidateIds.length)return x;
   const y={...x,frameCount:Number(x.frameCount)||x.frames?.length||x.deckCandidateIds.length};
@@ -241,7 +336,7 @@ async function hydrateCreation(x){
   if(records.some(fr=>!fr?.imageData))return {...x,frames:[],missingDeckFrames:true};
   return {...x,frames:records.map(fr=>fr.imageData),frameCount:records.length};
 }
-async function dbPut(x){return rawDbPut(serializeCreationForStorage(x))}
+async function dbPut(x){return rawDbPut(serializeCreationForStorage(x),true)}
 async function dbGetRaw(id){if(!id)return null;const db=await openDB();return new Promise((res,rej)=>{const r=db.transaction(STORE).objectStore(STORE).get(id);r.onsuccess=()=>res(r.result||null);r.onerror=()=>rej(r.error)})}
 async function dbGet(id){return hydrateCreation(await dbGetRaw(id))}
 // Received roulette IDs are content-addressed: re-opening the same photos
@@ -251,8 +346,12 @@ async function saveReceivedCreation(c){
  if(!c?.shareImported||!Array.isArray(c.frames)||c.frames.length<2||c.frames.length>120)throw new Error('受信ルーレットの画像が不正です。');
  const bytes=JSON.stringify({version:1,title:c.title,mode:c.mode,times:c.times,frames:c.frames});
  if(bytes.length>48*1024*1024)throw new Error('受信データが48MBを超えています。');
- const checksum=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(bytes)));
- const id='received-'+Array.from(checksum,x=>x.toString(16).padStart(2,'0')).join('');
+ const subtle=window.crypto?.subtle;
+ if(!subtle&&typeof window.__memoryBackupDigest!=='function')throw new Error('受信データの検証機能を読み込めませんでした。');
+ const digest=subtle
+   ? Array.from(new Uint8Array(await subtle.digest('SHA-256',new TextEncoder().encode(bytes))),x=>x.toString(16).padStart(2,'0')).join('')
+   : window.__memoryBackupDigest(bytes);
+ const id='received-'+digest;
  const existing=await dbGetRaw(id);
  if(existing?.receivedRoulette&&Array.isArray(existing.frames)&&existing.frames.length){
    return {creation:existing,duplicate:true};
@@ -273,19 +372,22 @@ async function importReceivedCreation(c,{persist=true}={}){
  return {saved:true,id:result.creation.id,duplicate:result.duplicate,frameCount:c.frames.length};
 }
 window.__memoryReceiveImportCreation=importReceivedCreation;
+let receivedRenderGeneration=0;
 async function refreshReceivedList(){
+ const generation=++receivedRenderGeneration;
  const list=document.getElementById('receivedList');
  const status=document.getElementById('receivedListStatus');
  const count=document.getElementById('homeReceivedCount');
  const received=(await dbAll()).filter(x=>x.receivedRoulette);
+ if(generation!==receivedRenderGeneration)return;
  if(count)count.textContent=received.length?received.length+'件の受信ルーレット':'受け取ったルーレットを遊ぶ';
  if(!list)return;
- list.replaceChildren();
+ const fragment=document.createDocumentFragment();
  if(status)status.textContent=received.length?received.length+'件のルーレットが保存されています。':'受け取ったルーレットはまだありません。HTMLファイルを開くか、下から追加してください。';
  for(const x of received){
   const row=document.createElement('div');row.className='receivedCard';
   const photo=document.createElement('img');photo.alt='';photo.loading='lazy';
-  photo.src=await creationPreview(x)||'./icons/memory-roulette-omikuji.png?v=memorybrand2';
+  photo.src=await creationPreview(x)||'./icons/memory-roulette-omikuji.png?v=memorybrand3';
   const info=document.createElement('div');info.className='receivedCardDetails';
   const title=document.createElement('strong');window.MemoryI18n.setCreationTitle(title,x,'友達からのルーレット');
   const meta=document.createElement('small');
@@ -307,12 +409,45 @@ async function refreshReceivedList(){
    catch(err){if(status)status.textContent='削除できませんでした：'+String(err?.message||err);}
   });
   actions.append(play,remove);row.append(photo,info,actions);
-  window.MemoryI18n.localize(row);list.appendChild(row);
+  window.MemoryI18n.localize(row);fragment.appendChild(row);
  }
+ if(generation===receivedRenderGeneration)list.replaceChildren(fragment);
 }
 window.__memoryReceivedOnOpen=refreshReceivedList;
 function rememberLastRoulette(x){if(!x?.id)return;try{localStorage.setItem(LAST_ROULETTE_KEY,x.id);}catch(e){}}
-async function persistCreation(x){if(!x?.id||!Array.isArray(x.frames)||!x.frames.length)return;await dbPut(x);rememberLastRoulette(x);refreshLibrary().catch(e=>console.error('roulette history refresh failed',e));}
+const creationSaves=new Map();
+async function persistCreation(x){
+  if(!x?.id||!Array.isArray(x.frames)||!x.frames.length)return;
+  const previous=creationSaves.get(x.id)||Promise.resolve();
+  const work=previous.catch(()=>{}).then(()=>dbPut(x));
+  creationSaves.set(x.id,work);
+  try{
+    await work;
+    rememberLastRoulette(x);
+    refreshLibrary().catch(e=>console.error('roulette history refresh failed',e));
+  }finally{
+    if(creationSaves.get(x.id)===work)creationSaves.delete(x.id);
+  }
+}
+async function persistCreationDraw(id,entry){
+  await creationSaves.get(id)?.catch(()=>{});
+  const db=await openDB();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(STORE,'readwrite');
+    const store=tx.objectStore(STORE);
+    const request=store.get(id);
+    request.onsuccess=()=>{
+      const saved=request.result;
+      if(!saved)return;
+      const history=Array.isArray(saved.drawHistory)?saved.drawHistory:[];
+      const drawHistory=entry?[...history,entry].slice(-40):[];
+      store.put({...saved,drawHistory,updatedAt:Date.now()});
+    };
+    tx.oncomplete=resolve;
+    tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
+  });
+}
 async function dbAll(){const db=await openDB();return new Promise((res,rej)=>{const r=db.transaction(STORE).objectStore(STORE).getAll();r.onsuccess=()=>res(r.result.sort((a,b)=>(b.updatedAt||b.createdAt)-(a.updatedAt||a.createdAt)));r.onerror=()=>rej(r.error)})}
 async function dbDelete(id){
  const db=await openDB();
@@ -321,7 +456,7 @@ async function dbDelete(id){
   tx.objectStore(STORE).delete(id);
   tx.objectStore('deckMeta').delete(receivedDrawKey(id));
   tx.oncomplete=resolve;
-  tx.onabort=()=>reject(tx.error);
+  tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
  });
 }
 async function creationPreview(x){
@@ -341,18 +476,22 @@ async function migrateDeckCreationStorageV2(){
     }catch(e){console.warn('roulette history migration skipped',e);}
   }
 }
+let libraryRenderGeneration=0;
 async function refreshLibrary(){
+  const generation=++libraryRenderGeneration;
   const all=(await dbAll()).filter(x=>!x.receivedRoulette);
+  if(generation!==libraryRenderGeneration)return;
   const homeHistoryCount=$("homeHistoryCount");
   if(homeHistoryCount)homeHistoryCount.textContent=all.length?all.length+'件のルーレット':'まだありません';
-  library.innerHTML='';
   if(!all.length){library.innerHTML='<div class="note">まだ作ったルーレットはありません。</div>';return;}
   const rows=await Promise.all(all.map(async x=>({x,preview:await creationPreview(x)})));
+  if(generation!==libraryRenderGeneration)return;
+  library.replaceChildren();
   rows.forEach(({x,preview})=>{
     const count=Number(x.frameCount)||x.frames?.length||x.deckCandidateIds?.length||0;
     const el=document.createElement('div');
     el.className='saved';
-    const thumb=preview||'./icons/memory-roulette-omikuji.png?v=memorybrand2';
+    const thumb=preview||'./icons/memory-roulette-omikuji.png?v=memorybrand3';
     el.innerHTML=`<img src="${thumb}"><div class="savedMain"><div class="savedTitle"></div><div class="savedMeta">${x.mode==='omikuji'?'おみくじ':'通常ルーレット'} ・ ${new Date(x.updatedAt||x.createdAt).toLocaleString(window.MemoryI18n?.language||'ja-JP')} ・ ${count}枚</div><div class="savedBtns"><button class="primary open">遊ぶ</button><button class="secondary renameToggle">名前変更</button><button class="danger del">削除</button></div><div class="renameRow" style="display:none"><input type="text" value=""><button class="secondary saveName">保存</button></div></div>`;
     window.MemoryI18n.setCreationTitle(el.querySelector('.savedTitle'),x,'ルーレット');
     el.querySelector('.renameRow input').value=x.title;
@@ -371,13 +510,23 @@ async function refreshLibrary(){
     window.MemoryI18n.localize(el);library.appendChild(el);
   });
 }
-async function saveCurrentCreation(){ currentCreation=makeCreation(); await persistCreation(currentCreation); }
-let audioCtx=null;
+let audioCtx=null,audioResumePromise=null,audioGeneration=0;
 const activeTones=new Set();
 function ensureAudio(){
 if(!audioCtx){ const Ctx=window.AudioContext||window.webkitAudioContext; if(Ctx) audioCtx=new Ctx(); }
-if(audioCtx&&audioCtx.state==='suspended') audioCtx.resume();
+if(audioCtx?.state==='suspended'&&!audioResumePromise){
+  audioResumePromise=Promise.resolve(audioCtx.resume()).catch(err=>console.warn('audio resume failed',err))
+    .finally(()=>{audioResumePromise=null;});
+}
 return !!audioCtx;
+}
+function withRouletteAudio(action){
+  if(!primed||!ensureAudio())return;
+  if(audioCtx.state==='running'){action();return;}
+  const generation=audioGeneration;
+  audioResumePromise?.then(()=>{
+    if(generation===audioGeneration&&audioCtx.state==='running')action();
+  }).catch(err=>console.warn('roulette audio failed',err));
 }
 function tone(freq,dur,when=0,vol=.09,type='triangle'){
 if(!audioCtx||audioCtx.state!=='running') return;
@@ -396,11 +545,10 @@ function primeRouletteAudio(){ primed=true; ensureAudio(); }
 for(const input of [fileInput,$('receivedImportFile'),$('shareImportFile')]){
   input?.addEventListener('click',primeRouletteAudio);
 }
-function unlockAudio(){ primeRouletteAudio(); playSound('start'); }
+function unlockAudio(){ primeRouletteAudio(); }
 function playSound(name){
-if(!primed||!ensureAudio()) return;
 const seq={start:[[523,.14,0],[659,.16,.10],[784,.22,.22]],'吉':[[523,.20,0],[659,.24,.13],[784,.34,.30],[1047,.48,.48]],'小吉':[[587,.20,0],[698,.24,.13],[784,.34,.30],[988,.48,.48]],'中吉':[[659,.20,0],[784,.24,.13],[988,.34,.30],[1175,.50,.48]],'末吉':[[494,.20,0],[587,.24,.13],[698,.34,.30],[784,.48,.48]],'凶':[[466,.28,0],[392,.32,.20],[330,.50,.46]],'大凶':[[392,.32,0],[330,.38,.24],[262,.62,.54]],'大吉':[[523,.16,0],[659,.16,.11],[784,.18,.22],[1047,.24,.34],[1319,.38,.52],[1568,.65,.78]],'大大吉':[[659,.14,0],[784,.14,.09],[1047,.16,.18],[1319,.18,.28],[1568,.22,.40],[2093,.42,.58],[2637,.58,.78]]}[name]||[[523,.2,0]];
-seq.forEach(([f,d,w],i)=>tone(f,d,w,(name==='大吉'||name==='大大吉')?.12:.08,i%2?'sine':'triangle'));
+withRouletteAudio(()=>seq.forEach(([f,d,w],i)=>tone(f,d,w,(name==='大吉'||name==='大大吉')?.12:.08,i%2?'sine':'triangle')));
 }
 function updatePlayStageAspect(x){
 stage.classList.remove('stageLandscape');
@@ -410,18 +558,18 @@ stage.style.removeProperty('aspect-ratio');
 if(x?.deckPreferPortrait)return;
 if(x?.deckMode&&x?.deckAllLandscape===false)return;
 const src=x?.frames?.[0];
-if(!src)return;
+if(typeof src!=='string'||!src)return;
 const probe=new Image();
 probe.onload=()=>{
   if(activeCreation!==x)return;
-  const w=Number(probe.naturalWidth)||0;
-  const h=Number(probe.naturalHeight)||0;
-  if(!w||!h)return;
+  const w=probe.naturalWidth,h=probe.naturalHeight;
+  if(!Number.isFinite(w)||!Number.isFinite(h)||w<=0||h<=0)return;
   if(w/h>1.12){
     stage.classList.add('stageLandscape');
     stage.style.aspectRatio=w+' / '+h;
   }
 };
+probe.onerror=()=>{probe.onload=null;};
 probe.src=src;
 }
 let wheelActive=false;
@@ -437,13 +585,14 @@ function preparePlay(x){
   }
   rememberLastRoulette(x);
   activeCreation=x; currentIndex=0;
+  setClassicRouletteAction('もう一度回す');
   updatePlayStageAspect(x);
   playSection.style.display='block';
   fortuneBadge.style.display='none'; resultCard.style.display='none';
   playImage.src=x.frames[0];
   window.__memoryOnRoulettePrepared?.(x);
   playSection.scrollIntoView({behavior:'smooth'});
-  startRun(false);
+  startRun();
 }
 
 function showRandom(){
@@ -457,6 +606,7 @@ function showRandom(){
 }
 function startRun(withSound=true){
   if(running||!activeCreation?.frames?.length)return;
+  clearCelebration();
   running=true;
   window.__memoryShareOnStarted?.(activeCreation);
   window.__memoryOnRouletteStarted?.();
@@ -464,8 +614,11 @@ function startRun(withSound=true){
   clearInterval(timer); timer=null;
   wheelActive=rouletteDisplayEl.value==='reel';
   if(wheelActive){
+    const focused=classicRouletteAction&&document.activeElement===classicRouletteAction;
     startPhotoWheel(activeCreation);
+    if(focused)$('photoWheelAction')?.focus();
   }else{
+    setClassicRouletteAction('ストップ');
     stage.classList.add('pulse');
     rouletteBadge.style.display='block'; rouletteBadge.textContent='タップでストップ';
     tapHint.textContent='画像をタップすると止まります';
@@ -473,6 +626,12 @@ function startRun(withSound=true){
     timer=setInterval(showRandom,75);
   }
   if(withSound)playSound('start');
+}
+function setClassicRouletteAction(label){
+  if(!classicRouletteAction)return;
+  classicRouletteAction.setAttribute('aria-label',label);
+  window.MemoryI18n?.localize(classicRouletteAction);
+  classicRouletteAction.hidden=false;
 }
 
 function newFrameDrawState(creation){
@@ -561,7 +720,7 @@ function drawReceivedCandidate(creation,visible){
    if(result)receivedDrawStates.set(creation,result.state);
    resolve(result ? result.index : drawInMemory());
   };
-  tx.onabort=()=>reject(tx.error);
+  tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
  })).catch(err=>{
   console.warn('received roulette draw state save failed',err);
   return drawInMemory();
@@ -571,75 +730,71 @@ function drawReceivedCandidate(creation,visible){
 function stopRouletteAtResult(showResult,onWheelLanded){
   if(!running||pendingStop||pendingWheelStart)return;
   const creation=activeCreation;
+  const wheel=wheelActive,token={};
+  const wheelControl=$('photoWheelAction');
+  const wheelControlFocused=wheel&&document.activeElement===wheelControl;
+  const requestedAt=performance.now();
+  pendingStop=token;
+  const isCurrent=()=>pendingStop===token&&activeCreation===creation;
   clearInterval(timer); timer=null;
   stage.classList.remove('pulse');
+  if(wheel)photoWheel.hold();
   const finish=index=>{
-    running=false;
+    if(!isCurrent())return;
+    pendingStop=null;
+    running=wheelActive=false;
+    if(wheel)photoWheel.hide();
+    setClassicRouletteAction('もう一度回す');
+    const focused=document.activeElement;
+    if(wheelControlFocused&&(focused===document.body||focused===wheelControl||!focused))classicRouletteAction?.focus();
     if(Number.isInteger(index)&&index>=0&&index<creation.frames.length){
       currentIndex=index;
       playImage.src=creation.frames[index];
     }
     showResult();
   };
-  if(wheelActive){
-    const eligible = creation.deckMode && creation.deckDrawState
-      ? getDrawOrder(creation.deckDrawState, creation.deckCandidateIds)
-          .map(id => creation.deckCandidateIds.indexOf(id))
-      : creation.shareImported
-        ? getDrawOrder(receivedDrawStates.get(creation),
-            receivedDrawStates.get(creation).universeIds)
-        : getDrawOrder(localWheelDrawState(creation),
-            creation.frames.map((_, i) => i));
-    const visible=photoWheel.selection(eligible);
-    if(!visible)return;
-    photoWheel.hold();
-    const token={};
-    pendingStop=token;
-    const index=creation.shareImported ? drawReceivedCandidate(creation,visible)
-      : creation.deckMode&&creation.deckDrawState
-        ? window.__memoryDeckResolveStop(creation,undefined,visible)
-        : drawNextRouletteCandidate(localWheelDrawState(creation),creation.frames.map((_,i)=>i),visible);
-    Promise.resolve(index).then(selected=>{
-      if(pendingStop!==token)return;
-      if(selected===undefined){
-        // Another tab may have used all candidates displayed by this wheel.
-        wheelActive=running=false;
-        pendingStop=null;
-        startRun(false);
-        return;
-      }
-      photoWheel.stop(selected,async()=>{
-        onWheelLanded?.();
-        playImage.src=creation.frames[selected];
-        await playImage.decode().catch(()=>{});
-        if(pendingStop!==token)return;
-        pendingStop=null;
-        wheelActive=false;
-        photoWheel.hide();
-        finish(selected);
-      });
-    });
-    return;
-  }
-  if(creation.shareImported){
-    const index=drawReceivedCandidate(creation);
-    if(typeof index==='number'){finish(index);return;}
-    pendingStop=index;
-    index.then(result=>{
-      if(pendingStop!==index)return;
-      pendingStop=null;
-      if(activeCreation===creation&&running)finish(result);
-    });
-    return;
-  }
-  finish(creation.deckMode?window.__memoryDeckResolveStop?.(creation,currentIndex):undefined);
+  const recover=error=>{
+    if(error)console.error('roulette stop failed',error);
+    if(!isCurrent())return;
+    cancelRouletteSpin();
+    startRun(false);
+  };
+  const choose=()=>{
+    if(creation.shareImported)return drawReceivedCandidate(creation);
+    if(window.__memoryDeckIsLiveCreation?.(creation))return window.__memoryDeckResolveStop(creation,isCurrent);
+    if(wheel||creation.deckMode){
+      const state=localWheelDrawState(creation);
+      return drawNextRouletteCandidate(state,state.universeIds);
+    }
+    return currentIndex;
+  };
+  Promise.resolve().then(choose).then(selected=>{
+    if(!isCurrent())return;
+    if(selected===null){
+      cancelRouletteSpin();
+      alert('抽選できる写真がありません。使う動画を選び直してください。');
+      window.__memoryBackFromPlay?.();
+      return;
+    }
+    if(!Number.isInteger(selected)||!creation.frames[selected]){recover();return;}
+    if(!wheel){finish(selected);return;}
+    photoWheel.stop(selected,()=>{
+      if(!isCurrent())return;
+      try{onWheelLanded?.();}catch(error){console.error('roulette landing feedback failed',error);}
+      playImage.src=creation.frames[selected];
+      playImage.decode().catch(()=>{}).then(()=>finish(selected)).catch(recover);
+    },requestedAt);
+  }).catch(recover);
 }
 
 function cancelRouletteSpin(){
   pendingStop=pendingWheelStart=null;
+  audioGeneration++;
+  clearCelebration();
   running=wheelActive=false;
   clearInterval(timer); timer=null;
   photoWheel.hide();
+  if(activeCreation)setClassicRouletteAction('もう一度回す');
   stage.classList.remove('pulse');
 }
 function stopRun(){stopRouletteAtResult(showStoppedRoulette);}
@@ -665,11 +820,67 @@ if(activeCreation?.deckMode){
 window.__memoryShareOnStopped?.({index:currentIndex,fortune:activeCreation.mode==='omikuji'?resultText.dataset.fortune:null,mode:activeCreation.mode});
 window.__memoryOnRouletteStopped?.();
 }
-function celebrate(){ bigOverlay.classList.remove('show'); void bigOverlay.offsetWidth; bigOverlay.classList.add('show'); const pal=['#ffd700','#fff0a0','#fff','#ff5a61','#ff9d00']; for(let i=0;i<90;i++){ const e=document.createElement('div'); e.className='confetti'; e.style.left=Math.random()*100+'vw'; e.style.width=7+Math.random()*9+'px'; e.style.height=10+Math.random()*18+'px'; e.style.background=pal[Math.floor(Math.random()*pal.length)]; e.style.animationDuration=1.8+Math.random()*1.6+'s'; e.style.animationDelay=Math.random()*.3+'s'; document.body.appendChild(e); setTimeout(()=>e.remove(),3800); } if(navigator.vibrate) navigator.vibrate([100,60,140,70,260]); playSound('大吉'); setTimeout(()=>bigOverlay.classList.remove('show'),2500); }
-fileInput.addEventListener('change',()=>{ if(fileInput.files?.length){ currentCreation=null; if(typeof window.__memoryDeckHandleFiles==='function'){ window.__memoryDeckHandleFiles(Array.from(fileInput.files)); return; } extractFromCurrentFile(); } });
-reextractBtn.addEventListener('click',()=>{ if(lastFile){ currentCreation=null; extractFromCurrentFile(); } });
+let celebrationTimer,confettiTimer;
+function clearCelebration(){
+  clearTimeout(celebrationTimer);
+  clearTimeout(confettiTimer);
+  bigOverlay.classList.remove('show');
+  document.querySelectorAll('.confetti').forEach(el=>el.remove());
+}
+function celebrate(){
+  clearCelebration();
+  void bigOverlay.offsetWidth;
+  bigOverlay.classList.add('show');
+  const palette=['#ffd700','#fff0a0','#fff','#ff5a61','#ff9d00'];
+  for(let i=0;i<90;i++){
+    const element=document.createElement('div');
+    element.className='confetti';
+    element.style.left=Math.random()*100+'vw';
+    element.style.width=7+Math.random()*9+'px';
+    element.style.height=10+Math.random()*18+'px';
+    element.style.background=palette[Math.floor(Math.random()*palette.length)];
+    element.style.animationDuration=1.8+Math.random()*1.6+'s';
+    element.style.animationDelay=Math.random()*.3+'s';
+    document.body.appendChild(element);
+  }
+  navigator.vibrate?.([100,60,140,70,260]);
+  playSound('大吉');
+  celebrationTimer=setTimeout(()=>bigOverlay.classList.remove('show'),2500);
+  confettiTimer=setTimeout(()=>document.querySelectorAll('.confetti').forEach(el=>el.remove()),3800);
+}
+fileInput.addEventListener('change',()=>{
+  if(!fileInput.files?.length)return;
+  if(legacyExtractionActive||window.__memoryDeckIsBusy?.()){
+    alert('別の動画分析またはバックアップ・復元が実行中です');
+    fileInput.value='';
+    return;
+  }
+  window.__memoryNavigate?.('create');
+  currentCreation=null;
+  if(typeof window.__memoryDeckHandleFiles==='function'){
+    window.__memoryDeckHandleFiles(Array.from(fileInput.files)).catch(err=>{
+      alert(err?.message||String(err));
+      fileInput.value='';
+    });
+    return;
+  }
+  extractFromCurrentFile();
+});
+reextractBtn.addEventListener('click',()=>{ if(lastFile&&!legacyExtractionActive){ currentCreation=null; extractFromCurrentFile(); } });
 playBtn.addEventListener('click',()=>{ if(!selectedFrames.length) return; unlockAudio(); currentCreation=makeCreation(); persistCreation(currentCreation).catch(e=>console.error('roulette history save failed',e)); preparePlay(currentCreation); });
-stage.addEventListener('pointerdown',e=>{ if(e.target.closest('#photoWheel'))return; e.preventDefault(); if(!primed) unlockAudio(); if(running) stopRun(); else startRun(); },{passive:false});
+function activateRouletteStage(){
+  if(!primed)unlockAudio();
+  if(running)stopRun();
+  else startRun();
+}
+classicRouletteAction?.addEventListener('click',activateRouletteStage);
+classicRouletteAction?.addEventListener('keydown',event=>{
+  if(event.repeat&&(event.key==='Enter'||event.key===' '))event.preventDefault();
+});
+if(!classicRouletteAction)stage.addEventListener('pointerdown',e=>{
+  if(e.target.closest('button,a,input,label,select,textarea,[role="button"]'))return;
+  e.preventDefault();activateRouletteStage();
+},{passive:false});
 // Abandoning a spin does not count as stopping/drawing a result.
 function exitRoulette(){
   const interrupted=running;
@@ -720,4 +931,4 @@ window.__memoryHistoryMigrationPromise.then(()=>Promise.all([refreshLibrary(),re
 window.addEventListener('DOMContentLoaded',()=>setTimeout(()=>{
   window.__memorySettingsReady.then(()=>restoreLastRouletteAfterReload());
 },0));
-if('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>{});
+if(!isRouletteExperiment()&&'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>{});

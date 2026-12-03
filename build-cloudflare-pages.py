@@ -27,6 +27,7 @@ entries = manifest["files"]
 if not isinstance(entries, list) or len(entries) > 20000:
     raise SystemExit("Invalid Pages file manifest")
 seen = set()
+shipped = []
 output.mkdir()
 for entry in entries:
     path = Path(entry["path"])
@@ -49,7 +50,7 @@ for entry in entries:
     target = output / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
-shutil.copyfile(root / "release-manifest.json", output / "release-manifest.json")
+    shipped.append(path)
 
 # Cloudflare sets CF_PAGES_URL. On preview hosts, use the stable project hostname.
 # This does not hardcode the development Pages domain or any private reference.
@@ -73,4 +74,19 @@ if deployment:
     print(f"OGP canonical site: {canonical}")
 elif os.environ.get("CF_PAGES"):
     raise SystemExit("Cloudflare build is missing CF_PAGES_URL")
-print(f"Validated {len(entries)} public files; generated _site")
+
+# The site manifest describes the final Pages output directory, including the
+# _headers configuration and rewritten HTML. It excludes the repository
+# metadata and the manifest itself.
+site_entries = []
+for path in sorted(shipped):
+    data = (output / path).read_bytes()
+    site_entries.append({
+        "path": path.as_posix(), "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    })
+(output / "release-manifest.json").write_text(
+    json.dumps({"version": manifest["version"], "files": site_entries}, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8",
+)
+print(f"Validated {len(entries)} public files; generated _site with {len(site_entries)} assets")

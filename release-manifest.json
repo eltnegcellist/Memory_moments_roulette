@@ -1,10 +1,10 @@
 {
-  "version": "v1.4.0",
+  "version": "v1.5.0",
   "files": [
     {
       "path": "README.md",
       "bytes": 3326,
-      "sha256": "98d4de37ef508f453731d47218df5dd762b5bbe74e1ae29d7946755dd1963aac"
+      "sha256": "582aae73c8b4f6ec42d26dc4f9bef45a3ebc0aa445ac2ad8c8264254ba0bc920"
     },
     {
       "path": "_headers",
@@ -64,7 +64,7 @@
     {
       "path": "index.html",
       "bytes": 58512,
-      "sha256": "c90719f18865f946f983da37d18674a8a45025574615f67b148c8919a1a8f156"
+      "sha256": "b6c4ddbcc29c28956f15690762a85ce98df98bdf57e94ae14c4f8dc02455e483"
     },
     {
       "path": "manifest.intl.webmanifest",
@@ -118,8 +118,8 @@
     },
     {
       "path": "sw.js",
-      "bytes": 4264,
-      "sha256": "7a01ca28e8ca4b4c1809143cde2828a3429cdc2638d79356c9ca206b5c318798"
+      "bytes": 4251,
+      "sha256": "4c1b66963bcb45eaa3d39781089eec2dc257befe2c4315de1987d16feb1deefb"
     },
     {
       "path": "wheel.js",

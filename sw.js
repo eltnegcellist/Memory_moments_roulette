@@ -1,4 +1,4 @@
-const CACHE='baby-roulette-pages-experiment-20261202';
+const CACHE='baby-roulette-pages-v1.5.0';
 const ASSETS=["./","./index.html","./reset.html","./style.css?v=audit-settings-20261202","./deluxe.css?v=1.3.0-release-20261109","./features.css?v=audit-settings-20261202","./share-studio.css?v=audit-settings-20261202","./i18n.js?v=audit-experiment-20261202","./navigation.js?v=audit-settings-20261202","./app.js?v=audit-experiment-20261202","./wheel.js?v=photo-wheel-20261117-e","./deck.js?v=audit-settings-20261202","./deluxe.js?v=fortune-l10n-20261120-b","./mp4-duration-fix.js?v=audit-offline-media-20261202","./media-save.js?v=audit-offline-media-20261202","./features.js?v=audit-settings-20261202","./shared-html-i18n.js?v=audit-offline-media-20261202","./share-studio.js?v=audit-settings-20261202","./hidden-settings.js?v=1.3.0-release-20261109","./manifest.intl.webmanifest?v=audit-offline-media-20261202","./manifest.webmanifest?v=audit-offline-media-20261202","./icons/memory-roulette-omikuji.png?v=memorybrand3"];
 const scope=new URL(self.registration.scope);
 if(!scope.pathname.endsWith('/'))scope.pathname+='/';

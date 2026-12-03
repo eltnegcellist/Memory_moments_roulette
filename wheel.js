@@ -10,7 +10,9 @@ const photoWheel = (() => {
   const zoomDuration = 1700;
   const brakingZoomDuration = 420;
   const overviewPadding = 12;
-  const minimumBrakeSteps = 3;
+  const nearestSwapStep = 4;
+  const farthestSwapStep = 8;
+  const stopWindow = 2600;
   const resultDelay = 350;
   const svgNS = 'http://www.w3.org/2000/svg';
   const wrapAngle = value => ((value % 360) + 360) % 360;
@@ -38,6 +40,7 @@ const photoWheel = (() => {
     node !== steppedRim && node.tagName.toLowerCase() === 'circle');
   const hubCircles = [...wheelSvg.children].filter(node => node.tagName.toLowerCase() === 'circle');
   let slots = [];
+  let sectorBounds = [];
   let lastPointedSlot = -1;
   let spinStartedAt = 0;
   let rimCircumference;
@@ -46,7 +49,7 @@ const photoWheel = (() => {
   let previousNearWidth;
   let angle = 0;
   let brake = null;
-  let selecting = false;
+  let stopZoom = null;
   let animationFrame;
   let landingTimer;
   let pressedControl;
@@ -59,6 +62,7 @@ const photoWheel = (() => {
 
   function render(frames) {
     slots = Array.from(frames.keys()).filter(index => frames[index]);
+    sectorBounds = [];
     lastPointedSlot = -1;
     angle = 0;
     // World geometry is independent of the camera. The full circular wheel
@@ -107,8 +111,8 @@ const photoWheel = (() => {
     steppedRim.setAttribute('stroke-dasharray', markLength + ' ' + (markSpacing - markLength));
     steppedRim.setAttribute('stroke-dashoffset', '0');
 
-    const sources = slots.map((index, slot) => svgElement('image', {
-      id:'photoWheelSource' + slot, href:frames[index], width:sourceSize, height:sourceSize,
+    const sources = slots.map(index => svgElement('image', {
+      id:'photoWheelSource' + index, href:frames[index], width:sourceSize, height:sourceSize,
       preserveAspectRatio:'xMidYMid slice'
     }));
     const masks = [];
@@ -128,6 +132,7 @@ const photoWheel = (() => {
       const ys = extrema.map(p => p.y);
       const x = Math.min(...xs), y = Math.min(...ys);
       const width = Math.max(...xs) - x, height = Math.max(...ys) - y;
+      sectorBounds.push({x,y,width,height});
       const size = Math.max(width, height) + 2;
       const photoX = x + (width - size) / 2;
       const photoY = y + (height - size) / 2;
@@ -136,7 +141,7 @@ const photoWheel = (() => {
       mask.append(svgElement('path', {d:path}));
       masks.push(mask);
       const photo = svgElement('use', {
-        href:'#photoWheelSource' + slot,
+        href:'#photoWheelSource' + index,
         transform:'translate(' + photoX + ' ' + photoY + ') scale(' + size / sourceSize + ')'
       });
       const cropped = svgElement('g', {'clip-path':'url(#' + maskId + ')'});
@@ -183,12 +188,17 @@ const photoWheel = (() => {
     return 360 * stepsPerSecond / slots.length;
   }
 
-  function swapPhotos(pointedSlot) {
-    [...sectors.children].forEach((group, position) => {
-      const source = (position + pointedSlot) % slots.length;
-      group.querySelector('use').setAttribute('href', '#photoWheelSource' + source);
-      group.setAttribute('data-frame-index', slots[source]);
-    });
+  function renderSlot(position,source) {
+    const index=slots[source];
+    const group=sectors.children[position];
+    group.querySelector('use').setAttribute('href', '#photoWheelSource' + index);
+    group.setAttribute('data-frame-index', index);
+  }
+
+  function renderSlots(pointedSlot) {
+    for(let position=0;position<slots.length;position++){
+      renderSlot(position,(position+pointedSlot)%slots.length);
+    }
   }
 
   function draw(value) {
@@ -200,38 +210,100 @@ const photoWheel = (() => {
     const slot = Math.round(wrapAngle(-angle) / (360 / slots.length)) % slots.length;
     if (slot === lastPointedSlot) return;
     lastPointedSlot = slot;
-    swapPhotos(slot);
+    renderSlots(slot);
     window.__memoryShareOnFrame?.(slots[slot]);
   }
 
   function land() {
     setCamera(1);
-    draw(brake.target);
+    draw(brake.target ?? (-slots.indexOf(brake.index) * 360 / slots.length));
     sectors.children[0].setAttribute('data-selected', '');
     const done = brake.done;
     brake = null;
+    stopZoom = null;
     if (motion.matches) done();
     else landingTimer = setTimeout(done, resultDelay);
   }
 
+  function travelTo(slot) {
+    return wrapAngle(-slot * 360 / slots.length - angle);
+  }
+
+  function displayPosition(slot) {
+    return (slot-lastPointedSlot+slots.length)%slots.length;
+  }
+
+  function outsideCamera(slot) {
+    const bounds=sectorBounds[displayPosition(slot)];
+    const camera=wheelSvg.viewBox.baseVal;
+    const margin=4;
+    return bounds.x+bounds.width+margin<camera.x ||
+      bounds.x-margin>camera.x+camera.width ||
+      bounds.y+bounds.height+margin<camera.y ||
+      bounds.y-margin>camera.y+camera.height;
+  }
+
+  function startBraking(now) {
+    const step=360/slots.length;
+    let slot=slots.indexOf(brake.index);
+    const distance=travelTo(slot)/step;
+    if(distance>farthestSwapStep){
+      // The whole wheel is visible at first. Continue spinning while zooming
+      // and wait until both photos are outside the actual camera bounds.
+      if(!outsideCamera(slot))return;
+      let destination;
+      for(let i=farthestSwapStep;i>=nearestSwapStep;i--){
+        const candidate=(lastPointedSlot-i+slots.length)%slots.length;
+        const ahead=travelTo(candidate)/step;
+        if(ahead>=nearestSwapStep&&ahead<=farthestSwapStep&&outsideCamera(candidate)){
+          destination=candidate;
+          break;
+        }
+      }
+      if(destination===undefined)return;
+      [slots[slot],slots[destination]]=[slots[destination],slots[slot]];
+      renderSlot(displayPosition(slot),slot);
+      renderSlot(displayPosition(destination),destination);
+      slot=destination;
+    }
+    const travel=travelTo(slot);
+    const travelAtFullSpeed=1000*travel/runningSpeed();
+    const available=stopWindow-(now-brake.requestedAt);
+    const duration=Math.max(travelAtFullSpeed*1.12,Math.min(available,travelAtFullSpeed*3));
+    // Match the initial speed, then decelerate continuously to zero.
+    const exponent=Math.max(1,runningSpeed()*duration/(1000*(travel||step)));
+    Object.assign(brake,{from:angle,target:-slot*step,travel,duration,exponent,startedAt:now});
+  }
+
   function animate(now) {
-    if (brake) {
-      const elapsed = Math.max(0, now - brake.startedAt);
-      const progress = Math.min(1, elapsed / brake.duration);
-      if (progress === 1 || motion.matches) {
+    if (motion.matches) {
+      if (brake) {
         land();
         return;
       }
-      draw(brake.from + brake.travel * progress * (2 - progress));
-      const zoom = cameraEase(Math.min(1, elapsed / brakingZoomDuration));
-      setCamera(brake.zoomFrom + (1 - brake.zoomFrom) * zoom);
-    } else if (motion.matches) {
       setCamera(1);
     } else {
       const elapsed = Math.max(0, now - spinStartedAt - overviewHold);
-      draw(elapsed * runningSpeed() / 1000);
       const zoom = Math.min(1, Math.max(0, (elapsed - overviewSpin) / zoomDuration));
-      setCamera(cameraEase(zoom));
+      // The camera keeps the same clock while the draw resolves and the wheel brakes.
+      if (stopZoom) {
+        const closing = cameraEase(Math.min(1, Math.max(0, now - stopZoom.startedAt) / brakingZoomDuration));
+        setCamera(Math.max(zoomProgress, cameraEase(zoom), stopZoom.from + (1 - stopZoom.from) * closing));
+      } else {
+        setCamera(cameraEase(zoom));
+      }
+      if (brake?.startedAt !== undefined) {
+        const brakingElapsed = Math.max(0, now - brake.startedAt);
+        const progress = brake.duration ? Math.min(1, brakingElapsed / brake.duration) : 1;
+        if (progress === 1 && zoomProgress === 1) {
+          land();
+          return;
+        }
+        draw(brake.from + brake.travel * (1 - (1 - progress) ** brake.exponent));
+      } else {
+        draw(elapsed * runningSpeed() / 1000);
+        if (brake && (elapsed || slots.length === 1)) startBraking(now);
+      }
     }
     animationFrame = requestAnimationFrame(animate);
   }
@@ -240,6 +312,7 @@ const photoWheel = (() => {
     cancelAnimationFrame(animationFrame);
     clearTimeout(landingTimer);
     brake = null;
+    stopZoom = null;
   }
 
   for (const control of [surface, button]) {
@@ -274,47 +347,24 @@ const photoWheel = (() => {
   return {
     waiting(frames) {
       resetMotion();
-      selecting = false;
       render(frames);
       showControls('準備中…', true);
     },
     start(frames) {
       resetMotion();
       render(frames);
-      selecting = true;
       showControls('ストップ');
       spinStartedAt = performance.now();
       draw(0);
       animationFrame = requestAnimationFrame(animate);
     },
-    selection(eligible = null) {
-      if (!selecting) return false;
-      if (!eligible || slots.length <= 3) return new Set(slots);
-      // Prefer nearby undrawn photos so a wheel with 100 frames does not
-      // typically take an entire revolution to brake after a tap.
-      const allowed = new Set(eligible);
-      const step = 360 / slots.length;
-      const current = Math.round(wrapAngle(-angle) / step) % slots.length;
-      const upcoming = slots.map((index, position) => ({
-        index, distance:(current - position + slots.length) % slots.length || slots.length
-      })).filter(item => allowed.has(item.index))
-        .sort((a, b) => a.distance - b.distance);
-      const nearby = upcoming.filter(item => item.distance >= minimumBrakeSteps + 1).slice(0, 8);
-      if (nearby.length) return new Set(nearby.map(item => item.index));
-      return new Set(upcoming.slice(0, 1).map(item => item.index));
-    },
     hold() {
-      selecting = false;
+      stopZoom = { startedAt: performance.now(), from: zoomProgress };
       controls('減速中…', true);
     },
-    stop(index, done) {
-      const target = -slots.indexOf(index) * (360 / slots.length);
-      const travel = wrapAngle(target - angle);
-      // The next undrawn frame is normally at least four steps ahead.
-      // Do not force a full 100-frame revolution for the last remaining
-      // candidates when a target is closer than the preferred braking arc.
-      const duration = Math.max(700, 2000 * travel / runningSpeed());
-      brake = {from:angle, target, travel, duration, startedAt:performance.now(), zoomFrom:zoomProgress, done};
+    stop(index, done, requestedAt=performance.now()) {
+      stopZoom ??= { startedAt: performance.now(), from: zoomProgress };
+      brake = {index,done,requestedAt};
       if (motion.matches) {
         cancelAnimationFrame(animationFrame);
         land();
@@ -322,7 +372,6 @@ const photoWheel = (() => {
     },
     hide() {
       resetMotion();
-      selecting = false;
       pressedControl = null;
       stage.classList.remove('photoWheelActive');
       surface.hidden = button.hidden = true;

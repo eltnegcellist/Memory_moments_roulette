@@ -465,6 +465,15 @@ body.howto-open{overflow:hidden}
 .deckNotice:empty{display:none}
 .deckNotice.ok{color:#35623f}
 .deckNotice.warn{color:#8b522e}
+#deckGlobalNotice{
+  position:fixed;top:max(.5rem,env(safe-area-inset-top));left:50%;
+  z-index:30;transform:translateX(-50%);pointer-events:none;
+  width:max-content;max-width:min(40rem,calc(100vw - 1rem));
+  max-height:24vh;overflow:hidden;margin:0;padding:.65rem .9rem;
+  border:1px solid #eadfd8;border-radius:.75rem;background:#fffaf5;
+  box-shadow:0 3px 12px #3920201a;
+}
+body[data-app-view="library"] #deckGlobalNotice{display:none}
 .deckManage{
   margin-top:14px;
   padding-top:13px;
@@ -842,6 +851,7 @@ body[data-app-view] .howtoBanner{will-change:auto}
   border-top:1px solid #f0e7e2;
 }
 .settingsItem:first-of-type{border-top:0}
+.settingsItem[hidden],.labSettingsInline .labSettingsItem[hidden]{display:none}
 .settingsItem>span{
   display:grid;
   gap:3px;
@@ -1302,6 +1312,14 @@ section.homeBenefits .homeBenefit small {
   background: var(--photo-wheel-backdrop);
   box-shadow: none;
 }
+#classicRouletteAction {
+  display:block;width:100%;height:100%;padding:0;border:0;
+  border-radius:inherit;background:transparent;touch-action:manipulation;
+}
+#classicRouletteAction:focus-visible { outline:3px solid #a52852;outline-offset:-4px; }
+:where(button,a,input,select,textarea):focus-visible { outline:2px solid #a52852;outline-offset:2px; }
+#classicRouletteAction[hidden],
+#stage.photoWheelActive #classicRouletteAction,
 #stage.photoWheelActive #playImage,
 #stage.photoWheelActive #rouletteBadge,
 #photoWheel[hidden], #photoWheelAction[hidden] { display: none; }

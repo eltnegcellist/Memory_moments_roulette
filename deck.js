@@ -15,6 +15,16 @@ const deckStatus=document.getElementById('deckStatus');
 const deckProcessingSummary=document.getElementById('deckProcessingSummary');
 const deckPicker=document.getElementById('deckPicker');
 const deckNotice=document.getElementById('deckNotice');
+const deckGlobalNotice=document.getElementById('deckGlobalNotice');
+if(deckNotice&&deckGlobalNotice){
+  const mirrorNotice=()=>{
+    if(deckGlobalNotice.textContent!==deckNotice.textContent)deckGlobalNotice.textContent=deckNotice.textContent;
+    deckGlobalNotice.classList.toggle('ok',deckNotice.classList.contains('ok'));
+    deckGlobalNotice.classList.toggle('warn',deckNotice.classList.contains('warn'));
+  };
+  new MutationObserver(mirrorNotice).observe(deckNotice,{attributes:true,attributeFilter:['class'],childList:true,characterData:true,subtree:true});
+  mirrorNotice();
+}
 const deckDrawBtn=document.getElementById('deckDrawBtn');
 const deckAddBtn=document.getElementById('deckAddBtn');
 const deckManageBtn=document.getElementById('deckManageBtn');
@@ -38,6 +48,8 @@ const homeSavedVideoCount=document.getElementById('homeSavedVideoCount');
 if(!deckCard||!deckDrawBtn||!deckPicker)return;
 
 let processing=false;
+let deckStartInProgress=false;
+const liveDeckCreations=new WeakSet();
 let libraryManageMode=false;
 const selectedSourceIds=new Set();
 const thumbnailJobs=new Map();
@@ -53,17 +65,45 @@ const thumbnailObserver=typeof IntersectionObserver!=='undefined'
       }
     },{rootMargin:'320px 0px'})
   : null;
-let selectionLoaded=false;
+let selectionLoaded=false,selectionLoadPromise=null;
+let deckRenderGeneration=0;
 let lastDeckSources=[];
 let backgroundQueue=Promise.resolve();
-const queuedSourceIds=new Set();
+const queuedSourceJobs=new Map();
 // Keep user-picked source videos in this tab until the next roulette batch.
 const liveReplaySourceFiles=new Map();
 const opfsWriteJobs=new Map();
 const OPFS_PREFIX='memory-moments-source-';
 let analysisResumeQueue=Promise.resolve();
 const analysisResumeSourceIds=new Set();
-let analysisResumeScanning=false;
+let analysisResumeScanning=false,analysisResumeRescan=false;
+let backgroundResumePromise=null,deckJobEpoch=0,analysisRetryTimer=null,analysisRetryAt=Infinity;
+let deckClearInProgress=false;
+const sourceJobVersions=new Map(),sourceFileLocks=new Map(),analysisLocalBlocked=new Map();
+const sourceJobVersion=id=>sourceJobVersions.get(id)||0;
+function invalidateSourceJobs(id){
+  sourceJobVersions.set(id,sourceJobVersion(id)+1);
+  liveReplaySourceFiles.delete(id);
+  analysisLocalBlocked.delete(id);
+}
+function deckJobError(kind,message){const e=new Error(message);e.deckFailureKind=kind;return e;}
+function checkSourceJob(id,version,epoch=deckJobEpoch){
+  if(epoch!==deckJobEpoch||(id&&version!==sourceJobVersion(id)))
+    throw deckJobError('cancelled','動画の処理は削除操作により中止されました');
+}
+async function withSourceFileLock(id,operation){
+  const previous=sourceFileLocks.get(id)||Promise.resolve();
+  const next=previous.catch(()=>{}).then(()=>navigator.locks?.request
+    ?navigator.locks.request('memory-moments-source-v1:'+id,operation):operation());
+  sourceFileLocks.set(id,next);
+  try{return await next;}finally{if(sourceFileLocks.get(id)===next)sourceFileLocks.delete(id);}
+}
+function sourceRecord(id){return storeValue(SOURCE_STORE,id);}
+// Restore can reuse an ID after deletion while another tab still has old work.
+function sourceMatches(record,incarnation){
+  return !!record&&(incarnation===undefined||(record.sourceIncarnation??null)===incarnation);
+}
+function validDeckImage(data){return typeof data==='string'&&/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]/i.test(data);}
 
 async function getAll(store){
   const db=await openDB();
@@ -88,7 +128,7 @@ async function metaPut(key,value){
   return new Promise((res,rej)=>{
     const tx=db.transaction(META_STORE,'readwrite');
     tx.objectStore(META_STORE).put({key,value,updatedAt:Date.now()});
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
   });
 }
 function hashString(s){
@@ -105,10 +145,12 @@ function sourceMomentDate(src){
   // Prefer the video's file timestamp so the library behaves more like a photo app.
   // Browsers do not reliably expose the original camera/container capture timestamp,
   // so addedAt remains the fallback for files whose lastModified is unavailable.
-  const fileTime=Number(src?.lastModified)||0;
-  const addedTime=Number(src?.addedAt)||0;
-  const t=fileTime>0?fileTime:(addedTime>0?addedTime:Date.now());
-  return new Date(t);
+  for(const time of [src?.lastModified,src?.addedAt]){
+    const timestamp=Number(time);
+    const date=new Date(timestamp);
+    if(timestamp>0&&Number.isFinite(date.getTime()))return date;
+  }
+  return new Date();
 }
 function sourceDisplayName(src){
   const d=sourceMomentDate(src);
@@ -171,23 +213,17 @@ async function ensureSourceThumbnail(src,img){
   if(src.thumbnailData){img.src=src.thumbnailData;return;}
   let job=thumbnailJobs.get(src.id);
   if(!job){
+    const version=sourceJobVersion(src.id);
     job=(async()=>{
       const first=await firstFrameForSource(src.id);
       if(!first?.imageData)return null;
       const thumb=await makeSourceThumbnail(first.imageData);
       if(!thumb)return null;
-      src.thumbnailData=thumb.dataUrl;
-      src.thumbnailSize=thumb.size;
-      src.thumbnailWidth=thumb.width;
-      src.thumbnailHeight=thumb.height;
-      src.storageBytes=(Number(src.storageBytes)||0)+thumb.size;
-      const db=await openDB();
-      await new Promise((res,rej)=>{
-        const tx=db.transaction(SOURCE_STORE,'readwrite');
-        tx.objectStore(SOURCE_STORE).put(src);
-        tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
-      });
-      return thumb.dataUrl;
+      const saved=await updateSourceRecord(src.id,current=>current.thumbnailData?null:{
+        thumbnailData:thumb.dataUrl,thumbnailSize:thumb.size,thumbnailWidth:thumb.width,thumbnailHeight:thumb.height,
+        storageBytes:Math.max(0,(Number(current.storageBytes)||0)-(Number(current.thumbnailSize)||0))+thumb.size
+      },{version,incarnation:src.sourceIncarnation??null});
+      return saved?.thumbnailData||null;
     })().finally(()=>thumbnailJobs.delete(src.id));
     thumbnailJobs.set(src.id,job);
   }
@@ -204,31 +240,28 @@ function loadSourceThumbnail(src,img){
     ensureSourceThumbnail(src,img);
   }
 }
-async function loadSelectedSources(sources){
-  const valid=new Set(sources.map(s=>s.id));
-  if(selectionLoaded){
-    for(const id of [...selectedSourceIds])if(!valid.has(id))selectedSourceIds.delete(id);
-    return;
-  }
-  selectionLoaded=true;
-  const saved=await metaGet('selectedSourceIds');
-  if(Array.isArray(saved)){
-    saved.filter(id=>valid.has(id)).forEach(id=>selectedSourceIds.add(id));
-  }else{
+function loadSelectedSources(){
+  if(selectionLoaded)return Promise.resolve();
+  if(!selectionLoadPromise)selectionLoadPromise=metaGet('selectedSourceIds').then(saved=>{
+    if(selectionLoaded)return;
+    selectionLoaded=true;
     selectedSourceIds.clear();
-  }
+    if(Array.isArray(saved))saved.forEach(id=>selectedSourceIds.add(id));
+  }).finally(()=>{selectionLoadPromise=null;});
+  return selectionLoadPromise;
 }
 async function saveSelectedSources(){
   await metaPut('selectedSourceIds',[...selectedSourceIds]);
 }
 function updateSelectionStatus(sources){
   const list=Array.isArray(sources)?sources:[];
-  const n=list.filter(s=>selectedSourceIds.has(s.id)).length;
+  const selected=list.filter(s=>selectedSourceIds.has(s.id));
+  const n=selected.length;
   const momentCount=list.reduce((total,s)=>total+(Number(s.candidateCount)||0),0);
   if(deckStatus){
     deckStatus.textContent=list.length
       ? list.length+'本の動画から '+momentCount+'個の一瞬を保存しています。'+(n?' 現在 '+n+'本を選択中です。':' ルーレットに使う動画を選んでください。')
-      : 'まだ保存した動画はありません。上の「新しい動画からルーレットを作る」から追加してください。';
+      : 'まだ保存した動画はありません。ホームの「新しい動画から作る」から追加してください。';
   }
   if(deckSelectionStatus){
     deckSelectionStatus.textContent=!list.length
@@ -240,7 +273,7 @@ function updateSelectionStatus(sources){
           : n+' / '+list.length+'本を選択中';
   }
   if(homeSavedVideoCount)homeSavedVideoCount.textContent=list.length?list.length+'本の保存済み動画から選ぶ':'まだ保存した動画はありません';
-  deckDrawBtn.disabled=!n||processing;
+  deckDrawBtn.disabled=!selected.some(s=>Number(s.candidateCount)>0)||processing||deckStartInProgress;
   deckDrawBtn.textContent=n>0&&n<list.length?'🎴 選んだ'+n+'本でおみくじを引く':'🎴 選んだ動画でおみくじを引く';
 }
 function deckTargetCount(duration){
@@ -290,53 +323,6 @@ function waitUntilVisible(){
     document.addEventListener('visibilitychange',on);
   });
 }
-async function captureDeckImage(time){
-  await waitUntilVisible();
-  await seekTo(time);
-  const maxEdge=1280;
-  const vw=Math.max(1,video.videoWidth||1),vh=Math.max(1,video.videoHeight||1);
-  const scale=Math.min(1,maxEdge/Math.max(vw,vh));
-  captureCanvas.width=Math.max(2,Math.round(vw*scale));
-  captureCanvas.height=Math.max(2,Math.round(vh*scale));
-  ctx.drawImage(video,0,0,captureCanvas.width,captureCanvas.height);
-  let dataUrl=captureCanvas.toDataURL('image/webp',.82);
-  if(!dataUrl.startsWith('data:image/webp'))dataUrl=captureCanvas.toDataURL('image/jpeg',.82);
-  return {dataUrl,width:captureCanvas.width,height:captureCanvas.height};
-}
-async function captureReplayBurst(targetTime){
-  const duration=Math.max(.05,Number(video.duration)||0);
-  const target=Math.max(0,Math.min(duration-.04,Number(targetTime)||0));
-  const reverse=target<EARLY_REPLAY_SECONDS;
-  const start=reverse?target:Math.max(0,target-REPLAY_SECONDS);
-  const end=reverse?Math.min(duration-.04,target+REPLAY_SECONDS):target;
-  const span=Math.max(.04,end-start);
-  const vw=Math.max(1,video.videoWidth||1),vh=Math.max(1,video.videoHeight||1);
-  const scale=Math.min(1,REPLAY_EDGE/Math.max(vw,vh));
-  captureCanvas.width=Math.max(2,Math.round(vw*scale));
-  captureCanvas.height=Math.max(2,Math.round(vh*scale));
-  const frames=[];
-  let totalBytes=0;
-  for(let i=0;i<REPLAY_FRAME_COUNT;i++){
-    const p=REPLAY_FRAME_COUNT===1?0:i/(REPLAY_FRAME_COUNT-1);
-    const t=start+span*p;
-    await seekTo(t);
-    ctx.drawImage(video,0,0,captureCanvas.width,captureCanvas.height);
-    let dataUrl=captureCanvas.toDataURL('image/webp',REPLAY_QUALITY);
-    if(!dataUrl.startsWith('data:image/webp'))dataUrl=captureCanvas.toDataURL('image/jpeg',REPLAY_QUALITY);
-    frames.push(dataUrl);
-    totalBytes+=approxDataUrlBytes(dataUrl);
-  }
-  if(reverse)frames.reverse();
-  return {
-    frames,
-    mode:reverse?'reverse':'forward',
-    span,
-    bytes:totalBytes,
-    width:captureCanvas.width,
-    height:captureCanvas.height,
-    count:frames.length
-  };
-}
 async function framesForSource(sourceId){
   const db=await openDB();
   return new Promise((res,rej)=>{
@@ -370,11 +356,9 @@ async function stats(){
     const totalBytes=x.bytes+(Number(src.thumbnailSize)||0);
     if(src.candidateCount!==x.count||src.storageBytes!==totalBytes){
       src.candidateCount=x.count;src.storageBytes=totalBytes;
-      try{
-        const db=await openDB();
-        const tx=db.transaction(SOURCE_STORE,'readwrite');
-        tx.objectStore(SOURCE_STORE).put(src);
-      }catch(e){}
+      // The legacy count fallback is a read only snapshot. Repair from fresh
+      // source + frame records, never write the old snapshot back.
+      if(!deckTransferBusy)refreshSourceStorage(src.id).catch(err=>console.warn('Deck statistics update failed',err));
     }
   }
   return {sources,count:frames.length,bytes};
@@ -409,24 +393,38 @@ async function creationHistoryBytes(){
     return all.reduce((n,x)=>n+jsonApproxBytes(x),0);
   }catch(e){return 0;}
 }
+// Storage totals are approximate. Coalesce renders and refresh on the next read
+// after a five-second TTL; local committed favorite mutations invalidate immediately.
+let favoriteBytesCache=null,favoriteBytesRequest=null,favoriteBytesRevision=0;
+window.__memoryInvalidateFavoriteBytes=()=>{
+  favoriteBytesRevision++;
+  favoriteBytesCache=favoriteBytesRequest=null;
+};
 async function favoriteBytes(){
-  try{
-    const db=await new Promise((resolve,reject)=>{
-      const r=indexedDB.open('babyExpressionRouletteLabDB',1);
-      r.onupgradeneeded=()=>{
-        if(!r.result.objectStoreNames.contains('dailyPhotos'))r.result.createObjectStore('dailyPhotos',{keyPath:'id'});
-      };
-      r.onsuccess=()=>resolve(r.result);
-      r.onerror=()=>reject(r.error);
-    });
-    const all=await new Promise((resolve,reject)=>{
-      const tx=db.transaction('dailyPhotos','readonly');
-      const r=tx.objectStore('dailyPhotos').getAll();
-      r.onsuccess=()=>resolve(r.result||[]);
-      r.onerror=()=>reject(r.error);
-    });
-    return all.reduce((n,x)=>n+jsonApproxBytes(x),0);
-  }catch(e){return 0;}
+  if(favoriteBytesCache&&Date.now()-favoriteBytesCache.at<5000)return favoriteBytesCache.bytes;
+  if(favoriteBytesRequest)return favoriteBytesRequest;
+  const revision=favoriteBytesRevision;
+  const request=(async()=>{
+    try{
+      const db=await openFavoriteDB();
+      const all=await new Promise((resolve,reject)=>{
+        const tx=db.transaction('dailyPhotos','readonly');
+        const r=tx.objectStore('dailyPhotos').getAll();
+        r.onsuccess=()=>resolve(r.result||[]);
+        r.onerror=()=>reject(r.error);
+        tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
+      });
+      const bytes=all.reduce((n,x)=>n+jsonApproxBytes(x),0);
+      if(revision===favoriteBytesRevision)favoriteBytesCache={at:Date.now(),bytes};
+      return bytes;
+    }catch(e){
+      console.warn('Could not estimate favorite storage',e);
+      return favoriteBytesCache?.bytes??0;
+    }
+  })();
+  favoriteBytesRequest=request;
+  try{return await request;}
+  finally{if(favoriteBytesRequest===request)favoriteBytesRequest=null;}
 }
 async function opfsPendingBytes(){
   try{
@@ -470,6 +468,8 @@ async function storageInfo(deckBytes){
 
 function sourceProgressState(src){
   if(src?.analysisPending){
+    const blocked=src.analysisRetryBlocked;
+    if(blocked)return {pending:true,percent:0,text:blocked==='frames'||blocked==='quota'?'容量または写真数の上限 ・ 空きを確保してください':blocked==='invalid'?'動画を読み取れません ・ 元動画を選び直してください':'自動再試行の上限 ・ 元動画を選び直してください'};
     return {
       pending:true,
       text:src.resumeNeedsFile
@@ -488,10 +488,12 @@ function renderProcessingSummary(sources){
     deckProcessingSummary.textContent='';
     return;
   }
-  const needsFile=list.filter(src=>src.resumeNeedsFile).length;
-  const resuming=list.length-needsFile;
+  const blocked=list.filter(src=>src.analysisRetryBlocked).length;
+  const needsFile=list.filter(src=>!src.analysisRetryBlocked&&src.resumeNeedsFile).length;
+  const resuming=list.length-needsFile-blocked;
   const parts=['シーン分析 '+list.length+'本'];
   if(resuming)parts.push('自動再開中 '+resuming+'本');
+  if(blocked)parts.push('再試行停止 '+blocked+'本');
   if(needsFile)parts.push('中断 '+needsFile+'本（同じ動画を選ぶと分析を再開）');
   deckProcessingSummary.textContent=parts.join(' ・ ');
   deckProcessingSummary.hidden=false;
@@ -500,7 +502,7 @@ function patchSourceProgressState(sourceId,patch){
   const src=lastDeckSources.find(x=>x.id===sourceId);
   if(src)Object.assign(src,patch);
   const state=sourceProgressState(src||patch);
-  document.querySelectorAll('[data-source-id="'+sourceId+'"]').forEach(card=>{
+  document.querySelectorAll('[data-source-id="'+CSS.escape(String(sourceId))+'"]').forEach(card=>{
     const progress=card.querySelector('.deckVideoProgress');
     if(!state.pending){
       progress?.remove();
@@ -693,6 +695,7 @@ async function migrateSavedDrawCounts(){
     tx.objectStore(META_STORE).put({key:marker,value:true,updatedAt:Date.now()});
     tx.oncomplete=()=>resolve();
     tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
   });
 }
 function ensureSavedDrawCounts(){
@@ -721,6 +724,7 @@ window.__memoryDeckRecordDraw=sourceId=>{
     };
     tx.oncomplete=()=>resolve(nextCount);
     tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
   })).then(nextCount=>{
     if(nextCount===null)return;
     const src=lastDeckSources.find(x=>x.id===sourceId);
@@ -732,101 +736,129 @@ window.__memoryDeckRecordDraw=sourceId=>{
 };
 
 async function renderDeck(){
+  const generation=++deckRenderGeneration;
   await ensureSavedDrawCounts();
   const s=await stats();
+  await loadSelectedSources();
+  if(generation!==deckRenderGeneration)return;
   lastDeckSources=s.sources;
-  await loadSelectedSources(s.sources);
   const validIds=new Set(s.sources.map(x=>x.id));
   for(const id of [...selectedSourceIds])if(!validIds.has(id))selectedSourceIds.delete(id);
   updateSelectionStatus(s.sources);
   renderProcessingSummary(s.sources);
   const storage=await storageInfo(s.bytes);
+  if(generation!==deckRenderGeneration)return;
   if(deckStorage)deckStorage.textContent=storage.appText;
   if(appStorageBreakdown)appStorageBreakdown.textContent=storage.breakdownText;
   if(browserStorageDetails)window.MemoryI18n.setText(browserStorageDetails,storage.browserText);
   renderSourceLibraries();
 }
 async function deleteSource(sourceId){
+  if(deckTransferBusy){alert('バックアップまたは復元が実行中です');return;}
   selectedSourceIds.delete(sourceId);
-  queuedSourceIds.delete(sourceId);
-  await removeOpfsForSource(sourceId);
-  await saveSelectedSources();
-  const db=await openDB();
-  await new Promise((res,rej)=>{
-    const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE],'readwrite');
-    tx.objectStore(SOURCE_STORE).delete(sourceId);
-    const framesStore=tx.objectStore(FRAME_STORE);
-    const replayStore=tx.objectStore(REPLAY_STORE);
-    const idx=framesStore.index('sourceVideoId');
-    const req=idx.openCursor(IDBKeyRange.only(sourceId));
-    req.onsuccess=()=>{
-      const cur=req.result;
-      if(cur){
-        replayStore.delete(cur.primaryKey);
-        cur.delete();
-        cur.continue();
-      }
-    };
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+  invalidateSourceJobs(sourceId);
+  const deletedSource=await withDeckMutation(async()=>{
+    const db=await openDB();
+    return new Promise((res,rej)=>{
+      const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE,META_STORE],'readwrite',{durability:'strict'});
+      const ss=tx.objectStore(SOURCE_STORE),fs=tx.objectStore(FRAME_STORE),rs=tx.objectStore(REPLAY_STORE),ms=tx.objectStore(META_STORE);
+      const deleted=new Set(),source=ss.get(sourceId);
+      ss.delete(sourceId);
+      const req=fs.index('sourceVideoId').openCursor(IDBKeyRange.only(sourceId));
+      req.onsuccess=()=>{
+        const cur=req.result;
+        if(cur){deleted.add(cur.primaryKey);rs.delete(cur.primaryKey);cur.delete();cur.continue();return;}
+        const draw=ms.get('drawState');
+        draw.onsuccess=()=>{const record=draw.result;if(!record?.value)return;const state=record.value;
+          ms.put({...record,value:{...state,universeIds:(state.universeIds||[]).filter(id=>!deleted.has(id)),remainingIds:(state.remainingIds||[]).filter(id=>!deleted.has(id))},updatedAt:Date.now()});};
+        const selection=ms.get('selectedSourceIds');
+        selection.onsuccess=()=>{const record=selection.result;if(Array.isArray(record?.value))ms.put({...record,value:record.value.filter(id=>id!==sourceId),updatedAt:Date.now()});};
+      };
+      tx.oncomplete=()=>res(source.result);tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
+    });
   });
-  const state=await metaGet('drawState');
-  if(state){
-    state.remainingIds=(state.remainingIds||[]).filter(id=>!id.startsWith(sourceId+'-'));
-    state.universeIds=(state.universeIds||[]).filter(id=>!id.startsWith(sourceId+'-'));
-    await metaPut('drawState',state);
-  }
+  // Release the deck mutation before waiting for the source-file lock.
+  // The copy may be waiting for a short deck mutation of its own.
+  await withSourceFileLock(sourceId,async()=>{
+    const incarnation=deletedSource?.sourceIncarnation??null;
+    if(!sourceMatches(await sourceRecord(sourceId),incarnation))await removeOpfsForSource(sourceId,incarnation);
+  });
+  if(!processing)resumeInterruptedAnalyses().catch(console.warn);
 }
 async function existingSource(fingerprint){
   const all=await getAll(SOURCE_STORE);
   return all.find(x=>x.fingerprint===fingerprint)||null;
 }
-async function sourceHasReplay(sourceId){
-  const own=await framesForSource(sourceId);
-  return !!own.length&&own.every(x=>Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0);
-}
-async function saveSourceAndFrames(source,frames,replays){
-  const db=await openDB();
-  return new Promise((res,rej)=>{
-    const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE],'readwrite',{durability:'strict'});
-    const ss=tx.objectStore(SOURCE_STORE);
-    if(frames.length){
-      // The OPFS copy can finish while scene analysis is running. Preserve its
-      // latest state atomically instead of overwriting it with the provisional record.
+async function saveSourceAndFrames(source,frames,replays,job,create=false){
+  return withDeckMutation(async()=>{
+    checkSourceJob(source.id,job.version,job.epoch);
+    const db=await openDB();
+    return new Promise((res,rej)=>{
+      const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE],'readwrite',{durability:'strict'});
+      const ss=tx.objectStore(SOURCE_STORE),fs=tx.objectStore(FRAME_STORE),rs=tx.objectStore(REPLAY_STORE);
+      let reason=null;
       const req=ss.get(source.id);
       req.onsuccess=()=>{
-        const saved={...source};
-        for(const key of ['opfsName','opfsReady','opfsWriting','opfsSize','opfsSavedAt','resumeNeedsFile']){
-          if(req.result&&key in req.result)saved[key]=req.result[key];
-        }
-        ss.put(saved);
+        try{
+          checkSourceJob(source.id,job.version,job.epoch);
+          const current=req.result;
+          if(create){if(current)throw deckJobError('cancelled','動画IDが既に存在します');ss.add(source);return;}
+          if(!sourceMatches(current,job.incarnation)||!current.analysisPending)throw deckJobError('cancelled','動画の分析は既に完了または削除されました');
+          const saved={...current,...source};
+          for(const key of ['opfsName','opfsReady','opfsWriting','opfsSize','opfsSavedAt','resumeNeedsFile','drawCount']){
+            if(key in current)saved[key]=current[key];
+          }
+          if(frames.length){
+            const keys=fs.count(),sources=ss.getAll();
+            let pending=2;
+            const commit=()=>{
+              if(--pending)return;
+              try{
+                checkSourceJob(source.id,job.version,job.epoch);
+                if(keys.result+frames.length>MAX_FRAMES)throw deckJobError('frames','思い出デッキは最大'+MAX_FRAMES+'個です');
+                const otherBytes=sources.result.filter(x=>x.id!==source.id).reduce((n,x)=>n+(Number(x.storageBytes)||0),0);
+                if(otherBytes+(Number(saved.storageBytes)||0)>MAX_BYTES)throw deckJobError('quota','デッキの保存容量が上限に達しています');
+                ss.put(saved);frames.forEach(x=>fs.add(x));replays.forEach(x=>rs.add(x));
+              }catch(e){reason=e;tx.abort();}
+            };
+            keys.onsuccess=commit;sources.onsuccess=commit;
+          }else ss.put(saved);
+        }catch(e){reason=e;tx.abort();}
       };
-    }else{
-      ss.put(source);
-    }
-    const fs=tx.objectStore(FRAME_STORE);
-    const rs=tx.objectStore(REPLAY_STORE);
-    frames.forEach(x=>fs.put(x));
-    replays.forEach(x=>rs.put(x));
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+      tx.oncomplete=res;tx.onerror=()=>rej(reason||tx.error);tx.onabort=()=>rej(reason||tx.error||new Error('IndexedDB transaction aborted'));
+    });
   });
 }
 
-
-async function updateSourceRecord(sourceId,patch){
-  const db=await openDB();
-  return new Promise((res,rej)=>{
-    const tx=db.transaction(SOURCE_STORE,'readwrite',{durability:'strict'});
-    const store=tx.objectStore(SOURCE_STORE);
-    const req=store.get(sourceId);
-    req.onsuccess=()=>{
-      const src=req.result;
-      if(src)store.put({...src,...patch});
-    };
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
-  });
+// A patch callback sees the latest record in the same transaction. Missing
+// sources and cancelled generations are no-ops; never recreate a source.
+async function updateSourceRecord(sourceId,patch,options={}){
+  const version=options.version??sourceJobVersion(sourceId);
+  const write=async()=>{
+    if(version!==sourceJobVersion(sourceId))return null;
+    const db=await openDB();
+    return new Promise((res,rej)=>{
+      const tx=db.transaction(options.readFrames?[SOURCE_STORE,FRAME_STORE]:SOURCE_STORE,'readwrite',{durability:'strict'});
+      const store=tx.objectStore(SOURCE_STORE),req=store.get(sourceId);
+      let result=null,reason=null;
+      const apply=(src,frames)=>{
+        if(!sourceMatches(src,options.incarnation)||version!==sourceJobVersion(sourceId))return;
+        try{const delta=typeof patch==='function'?patch(src,frames):patch;
+          if(delta)store.put({...src,...delta});result=delta?{...src,...delta}:src;
+        }catch(e){reason=e;tx.abort();}
+      };
+      req.onsuccess=()=>{
+        if(!req.result)return;
+        if(options.readFrames){const frames=tx.objectStore(FRAME_STORE).index('sourceVideoId').getAll(IDBKeyRange.only(sourceId));frames.onsuccess=()=>apply(req.result,frames.result);}
+        else apply(req.result);
+      };
+      tx.oncomplete=()=>res(result);tx.onerror=()=>rej(reason||tx.error);tx.onabort=()=>rej(reason||tx.error||new Error('IndexedDB transaction aborted'));
+    });
+  };
+  return options.insideMutation?write():withDeckMutation(write);
 }
-function opfsFileName(sourceId){
-  return OPFS_PREFIX+sourceId+'.video';
+function opfsFileName(sourceId,incarnation=null){
+  return OPFS_PREFIX+sourceId+(incarnation?'~'+incarnation:'')+'.video';
 }
 async function opfsRoot(){
   if(!navigator.storage?.getDirectory)return null;
@@ -838,91 +870,126 @@ async function removeOpfsFileByName(name){
   if(!root)return;
   try{await root.removeEntry(name);}catch(e){}
 }
-async function removeOpfsForSource(sourceId){
-  await removeOpfsFileByName(opfsFileName(sourceId));
+async function removeOpfsForSource(sourceId,incarnation){
+  await removeOpfsFileByName(opfsFileName(sourceId,incarnation));
 }
 async function getOpfsResumeFile(src){
   const root=await opfsRoot();
   if(!root||!src?.id)return null;
-  const name=src.opfsName||opfsFileName(src.id);
+  const name=opfsFileName(src.id,src.sourceIncarnation);
+  if(src.opfsName&&src.opfsName!==name)return null;
   try{
     const handle=await root.getFileHandle(name);
     const file=await handle.getFile();
-    if(Number(src.fileSize)>0&&file.size!==Number(src.fileSize)){
-      await removeOpfsFileByName(name);
-      return null;
-    }
+    if(Number(src.fileSize)>0&&file.size!==Number(src.fileSize))return null;
     if(!file.size)return null;
     return file;
   }catch(e){return null;}
 }
-async function cleanupSourceOpfsIfComplete(sourceId){
-  if(opfsWriteJobs.has(sourceId))return;
-  const frames=await framesForSource(sourceId);
-  if(!frames.length)return;
-  const pending=frames.some(x=>x.imagePending||!(Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0));
-  if(pending)return;
-  await removeOpfsForSource(sourceId);
-  await updateSourceRecord(sourceId,{opfsReady:false,opfsWriting:false,opfsComplete:true,resumeNeedsFile:false,backgroundCompletedAt:Date.now()});
+async function cleanupSourceOpfsIfComplete(sourceId,version=sourceJobVersion(sourceId),expectedIncarnation){
+  if(version!==sourceJobVersion(sourceId)||opfsWriteJobs.has(opfsFileName(sourceId,expectedIncarnation)))return;
+  return withSourceFileLock(sourceId,async()=>{
+    if(version!==sourceJobVersion(sourceId))return;
+    const src=await sourceRecord(sourceId);
+    if(!sourceMatches(src,expectedIncarnation)||src.analysisPending)return;
+    const incarnation=src.sourceIncarnation??null;
+    const name=opfsFileName(sourceId,incarnation);
+    if(opfsWriteJobs.has(name))return;
+    const frames=await framesForSource(sourceId);
+    if(!frames.length||pendingTargetsFromFrames(frames).length)return;
+    // A failed capture leaves its pending bit set, so the original is retained.
+    for(const frame of frames){const replay=await storeValue(REPLAY_STORE,frame.id);if(!Array.isArray(replay?.frames)||replay.frames.length<2||!replay.frames.every(validDeckImage))return;}
+    // Lock order: source file first, then only the final metadata mutation.
+    await withDeckMutation(async()=>{
+      const latest=await sourceRecord(sourceId);
+      if(version!==sourceJobVersion(sourceId)||!sourceMatches(latest,incarnation)||latest.analysisPending||latest.opfsWriting||opfsWriteJobs.has(name))return;
+      await removeOpfsForSource(sourceId,incarnation);
+      await updateSourceRecord(sourceId,{opfsReady:false,opfsWriting:false,opfsComplete:true,resumeNeedsFile:false,backgroundCompletedAt:Date.now()},{version,incarnation,insideMutation:true});
+    });
+  });
 }
-function persistSourceFileForResume(file,sourceId){
+function persistSourceFileForResume(file,sourceId,incarnation=null){
   if(!file||!sourceId)return Promise.resolve(false);
-  if(opfsWriteJobs.has(sourceId))return opfsWriteJobs.get(sourceId);
-  const raw=(async()=>{
+  const name=opfsFileName(sourceId,incarnation);
+  const inFlight=opfsWriteJobs.get(name);
+  if(inFlight)return inFlight.promise;
+  const version=sourceJobVersion(sourceId);
+  // Copying a large file must not hold RESTORE_LOCK or enter the deck drain set.
+  // Only its short metadata updates participate in deck mutations.
+  const raw=withSourceFileLock(sourceId,async()=>{
+    const src=await sourceRecord(sourceId);
+    if(!sourceMatches(src,incarnation)||version!==sourceJobVersion(sourceId))return false;
     const root=await opfsRoot();
-    if(!root){
-      await updateSourceRecord(sourceId,{opfsReady:false,resumeNeedsFile:true,opfsWriting:false});
-      patchSourceProgressState(sourceId,{opfsReady:false,resumeNeedsFile:true,opfsWriting:false});
-      return false;
-    }
-    const name=opfsFileName(sourceId);
+    const patch=async delta=>{
+      const saved=await updateSourceRecord(sourceId,delta,{version,incarnation});
+      if(saved)patchSourceProgressState(sourceId,delta);
+      return saved;
+    };
+    if(!root){await patch({opfsReady:false,resumeNeedsFile:true,opfsWriting:false});return false;}
+    let writable=null,created=false;
     try{
-      await updateSourceRecord(sourceId,{opfsName:name,opfsReady:false,resumeNeedsFile:false,opfsWriting:true});
-      patchSourceProgressState(sourceId,{opfsName:name,opfsReady:false,resumeNeedsFile:false,opfsWriting:true});
-      const handle=await root.getFileHandle(name,{create:true});
-      const writable=await handle.createWritable();
+      const existing=await getOpfsResumeFile(src);
+      if(existing?.size===Number(file.size))return !!await patch({opfsName:name,opfsReady:true,opfsWriting:false,resumeNeedsFile:false});
+      if(!await patch({opfsName:name,opfsReady:false,resumeNeedsFile:false,opfsWriting:true}))return false;
+      checkSourceJob(sourceId,version);
+      const handle=await root.getFileHandle(name,{create:true});created=true;
+      writable=await handle.createWritable();
+      checkSourceJob(sourceId,version);
       await writable.write(file);
-      await writable.close();
+      checkSourceJob(sourceId,version);
+      if(!sourceMatches(await sourceRecord(sourceId),incarnation))throw deckJobError('cancelled','動画は削除されました');
+      await writable.close();writable=null;
       const saved=await handle.getFile();
-      if(Number(file.size)>0&&saved.size!==Number(file.size))throw new Error('temporary video size mismatch');
-      const patch={opfsName:name,opfsReady:true,opfsWriting:false,resumeNeedsFile:false,opfsSize:saved.size,opfsSavedAt:Date.now()};
-      await updateSourceRecord(sourceId,patch);
-      patchSourceProgressState(sourceId,patch);
+      if(!saved.size||saved.size!==Number(file.size))throw new Error('temporary video size mismatch');
+      if(!await patch({opfsName:name,opfsReady:true,opfsWriting:false,resumeNeedsFile:false,opfsSize:saved.size,opfsSavedAt:Date.now()})){
+        if(!sourceMatches(await sourceRecord(sourceId),incarnation))await root.removeEntry(name).catch(()=>{});
+        return false;
+      }
       return true;
     }catch(err){
+      if(writable)await writable.abort().catch(()=>{});
+      const latest=await sourceRecord(sourceId);
+      const retained=sourceMatches(latest,incarnation)?await getOpfsResumeFile(latest):null;
+      if(created&&retained?.size!==Number(file.size))await root.removeEntry(name).catch(()=>{});
+      if(version!==sourceJobVersion(sourceId)||!sourceMatches(latest,incarnation))return false;
       console.warn('temporary source save failed',err);
-      const patch={opfsReady:false,opfsWriting:false,resumeNeedsFile:true};
-      await updateSourceRecord(sourceId,patch);
-      patchSourceProgressState(sourceId,patch);
+      if(retained?.size===Number(file.size)){
+        return !!await patch({opfsName:name,opfsReady:true,opfsWriting:false,resumeNeedsFile:false,opfsSize:retained.size,opfsSavedAt:Date.now()});
+      }
+      await patch({opfsReady:false,opfsWriting:false,resumeNeedsFile:true});
       return false;
     }
-  })();
-  const tracked=raw.finally(async()=>{
-    opfsWriteJobs.delete(sourceId);
-    await cleanupSourceOpfsIfComplete(sourceId).catch(()=>{});
-    renderDeck().catch(()=>{});
   });
-  opfsWriteJobs.set(sourceId,tracked);
+  const tracked=raw.finally(async()=>{
+    if(opfsWriteJobs.get(name)?.promise===tracked)opfsWriteJobs.delete(name);
+    await cleanupSourceOpfsIfComplete(sourceId,version,incarnation).catch(()=>{});
+    renderDeck().catch(()=>{});
+    await resumeInterruptedAnalyses().catch(console.warn);
+  });
+  opfsWriteJobs.set(name,{sourceId,promise:tracked});
   return tracked;
 }
-async function clearOpfsSourceFiles(){
-  const root=await opfsRoot();
-  if(!root)return;
-  try{
-    for await(const [name] of root.entries()){
-      if(name.startsWith(OPFS_PREFIX)){
-        try{await root.removeEntry(name);}catch(e){}
-      }
-    }
-  }catch(e){}
+async function clearOpfsSourceFiles(sources){
+  // Never sweep arbitrary names after clear: another tab may have added a video.
+  for(const {id,sourceIncarnation=null} of sources)await withSourceFileLock(id,async()=>{
+    if(!sourceMatches(await sourceRecord(id),sourceIncarnation))await removeOpfsForSource(id,sourceIncarnation);
+  });
 }
 async function cleanupStaleBackupExports(){
+  // With Web Locks this runs exclusively. Otherwise only age-qualified
+  // OPFS exports are eligible; never sweep another tab's recent export.
   const root=await opfsRoot();
   if(!root)return;
   try{
-    for await(const [name] of root.entries()){
-      if(name.startsWith('memory-moments-backup-export-')){
-        try{await root.removeEntry(name);}catch(e){}
+    for await(const [name,handle] of root.entries()){
+      const match=/^memory-moments-backup-export-(\d+)(?:-[a-z0-9]+)?\.mmrbackup$/.exec(name);
+      if(match&&Date.now()-Number(match[1])>24*60*60*1000){
+        try{
+          if(deckTransferBusy||handle.kind!=='file')continue;
+          const file=await handle.getFile();
+          if(Date.now()-file.lastModified<=24*60*60*1000)continue;
+          if(!deckTransferBusy)await root.removeEntry(name);
+        }catch(e){}
       }
     }
   }catch(e){}
@@ -934,76 +1001,154 @@ function pendingTargetsFromFrames(frames){
     needReplay:!(Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0)
   })).filter(x=>x.needImage||x.needReplay);
 }
-async function resumePendingBackgroundWork(){
+function resumePendingBackgroundWork(){
+  if(deckClearInProgress)return Promise.resolve();
+  if(deckTransferBusy){deckTransferResumeDeferred=true;return Promise.resolve();}
+  if(backgroundResumePromise)return backgroundResumePromise;
+  backgroundResumePromise=resumePendingBackgroundWorkOnce().finally(()=>{backgroundResumePromise=null;});
+  return backgroundResumePromise;
+}
+async function resumePendingBackgroundWorkOnce(){
   const sources=await getAll(SOURCE_STORE);
-  const knownIds=new Set(sources.map(x=>x.id));
   const root=await opfsRoot();
-  if(root){
+  if(root&&navigator.locks?.request){
     try{
-      for await(const [name] of root.entries()){
-        if(!name.startsWith(OPFS_PREFIX))continue;
-        const sourceId=name.slice(OPFS_PREFIX.length,-'.video'.length);
-        if(!knownIds.has(sourceId)){
-          try{await root.removeEntry(name);}catch(e){}
-        }
+      for await(const [name,handle] of root.entries()){
+        if(!name.startsWith(OPFS_PREFIX)||!name.endsWith('.video')||handle.kind!=='file')continue;
+        const stem=name.slice(OPFS_PREFIX.length,-'.video'.length);
+        const separator=stem.lastIndexOf('~');
+        const sourceId=separator<0?stem:stem.slice(0,separator);
+        if(!sourceId||opfsWriteJobs.has(name))continue;
+        await withSourceFileLock(sourceId,async()=>{
+          if(opfsWriteJobs.has(name))return;
+          const latest=await sourceRecord(sourceId);
+          if(!latest||opfsFileName(sourceId,latest.sourceIncarnation)!==name){await root.removeEntry(name).catch(()=>{});return;}
+          if(latest.opfsWriting)return;
+          try{const file=await handle.getFile();if(!file.size&&!opfsWriteJobs.has(name))await root.removeEntry(name);}catch(e){}
+        });
       }
     }catch(e){}
   }
   const jobs=[];
   for(const src of sources){
-    if(opfsWriteJobs.has(src.id)||src.analysisPending)continue;
+    if(deckTransferBusy){deckTransferResumeDeferred=true;break;}
+    const version=sourceJobVersion(src.id),incarnation=src.sourceIncarnation??null;
+    const name=opfsFileName(src.id,incarnation);
+    if(opfsWriteJobs.has(name)||src.analysisPending)continue;
     const frames=await framesForSource(src.id);
     const targets=pendingTargetsFromFrames(frames);
     if(!targets.length){
-      await cleanupSourceOpfsIfComplete(src.id);
+      await cleanupSourceOpfsIfComplete(src.id,version,incarnation);
       continue;
     }
-    const imageReadyCount=frames.filter(x=>!x.imagePending).length;
-    const replayReadyCount=frames.filter(x=>Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0).length;
-    const file=await getOpfsResumeFile(src);
-    if(file){
-      await updateSourceRecord(src.id,{
-        opfsReady:true,resumeNeedsFile:false,opfsWriting:false,
-        imageReadyCount,imagePending:Math.max(0,frames.length-imageReadyCount),
-        replayReadyCount,replayPending:Math.max(0,frames.length-replayReadyCount)
-      });
-      jobs.push({file,sourceId:src.id,targets,resumed:true});
-    }else{
-      await updateSourceRecord(src.id,{
-        opfsReady:false,opfsWriting:false,resumeNeedsFile:true,
-        imageReadyCount,imagePending:Math.max(0,frames.length-imageReadyCount),
-        replayReadyCount,replayPending:Math.max(0,frames.length-replayReadyCount)
-      });
-    }
+    await withSourceFileLock(src.id,async()=>{
+      if(version!==sourceJobVersion(src.id)||opfsWriteJobs.has(name))return;
+      const latest=await sourceRecord(src.id);
+      if(!sourceMatches(latest,incarnation)||latest.analysisPending)return;
+      const file=await getOpfsResumeFile(latest);
+      if(!file&&latest.opfsWriting&&!navigator.locks?.request)return;
+      const saved=await updateSourceRecord(src.id,{opfsReady:!!file,resumeNeedsFile:!file,opfsWriting:false},{version,incarnation});
+      if(saved&&file)jobs.push({file,sourceId:src.id,targets,resumed:true,version,incarnation});
+    });
   }
   enqueueBackgroundJobs(jobs);
   renderDeck().catch(()=>{});
 }
 
 
+const ANALYSIS_RETRY_LIMIT=3;
+function analysisFailureKind(err){return err?.deckFailureKind||(err?.name==='QuotaExceededError'?'quota':'temporary');}
+function analysisRetryPatch(src,kind,message,capacity){
+  const retries=Math.max(0,Number(src.analysisRetryCount)||0)+(kind==='temporary'?1:0);
+  const blocked=kind==='frames'||kind==='quota'||kind==='invalid'?kind:retries>=ANALYSIS_RETRY_LIMIT?'retry-limit':null;
+  return {analysisPending:true,analysisResuming:false,analysisRetryCount:retries,analysisRetryBlocked:blocked,
+    analysisRetryAfter:blocked?0:Date.now()+15000*Math.max(1,retries),analysisLastError:String(message),
+    analysisBlockedCount:capacity?.count??null,analysisBlockedHeadroom:capacity?.headroom??null};
+}
+async function recordAnalysisFailure(id,version,err,incarnation){
+  const kind=analysisFailureKind(err);
+  if(kind==='cancelled'||version!==sourceJobVersion(id))return;
+  const current=await stats();
+  const capacity={count:current.count,headroom:Math.max(0,(await effectiveByteLimit(current.bytes))-current.bytes)};
+  const saved=await updateSourceRecord(id,src=>src.analysisPending?analysisRetryPatch(src,kind,err?.message||err,capacity):null,{version,incarnation});
+  if(!saved||!saved.analysisPending)return;
+  if(kind==='invalid'){
+    // Only a failed analysis with no saved moments may discard its temporary video.
+    await withSourceFileLock(id,async()=>{
+      await withDeckMutation(async()=>{
+        const latest=await sourceRecord(id);
+        if(version!==sourceJobVersion(id)||!sourceMatches(latest,incarnation)||!latest.analysisPending||latest.analysisRetryBlocked!=='invalid'||(await framesForSource(id)).length)return;
+        await removeOpfsForSource(id,latest.sourceIncarnation);
+        await updateSourceRecord(id,{opfsReady:false,opfsWriting:false,resumeNeedsFile:true},{version,incarnation,insideMutation:true});
+      });
+    });
+  }else if(version===sourceJobVersion(id)&&!saved.analysisRetryBlocked)scheduleAnalysisRetry(saved.analysisRetryAfter);
+  if(deckNotice){deckNotice.textContent=String(err?.message||err)+(saved.analysisRetryBlocked?' 自動再試行を停止しました。容量を確保するか元動画を選び直してください。':' 元動画を保持して再試行します（保存済みの場合）。');deckNotice.className='note deckNotice warn';}
+}
+function cancelAnalysisRetry(){
+  if(analysisRetryTimer!==null)clearTimeout(analysisRetryTimer);
+  analysisRetryTimer=null;analysisRetryAt=Infinity;
+}
+function scheduleAnalysisRetry(at){
+  if(analysisRetryTimer&&analysisRetryAt<=at)return;
+  if(analysisRetryTimer)clearTimeout(analysisRetryTimer);
+  analysisRetryAt=at;
+  analysisRetryTimer=setTimeout(()=>{analysisRetryTimer=null;analysisRetryAt=Infinity;resumeInterruptedAnalyses().catch(console.warn);},Math.max(1000,at-Date.now()));
+}
+function analysisCanResume(src,capacity,now=Date.now()){
+  if(!src.analysisPending||Number(src.analysisRetryCount)>=ANALYSIS_RETRY_LIMIT)return false;
+  if(src.resumeNeedsFile&&!src.opfsWriting)return false;
+  const blocked=src.analysisRetryBlocked;
+  if(blocked==='frames')return capacity.count<MAX_FRAMES&&capacity.count<Number(src.analysisBlockedCount);
+  if(blocked==='quota')return capacity.headroom>Math.max(0,Number(src.analysisBlockedHeadroom)||0)+1024*1024;
+  if(blocked)return false;
+  return !(Number(src.analysisRetryAfter)>now);
+}
 async function resumeInterruptedAnalyses(){
-  if(processing||document.hidden||analysisResumeScanning)return;
+  if(deckClearInProgress)return;
+  if(deckTransferBusy){deckTransferResumeDeferred=true;return;}
+  if(processing||document.hidden)return;
+  if(analysisResumeScanning){analysisResumeRescan=true;return;}
   analysisResumeScanning=true;
+  const epoch=deckJobEpoch;
   try{
     const sources=await getAll(SOURCE_STORE);
-    const pending=sources.filter(src=>src.analysisPending&&!analysisResumeSourceIds.has(src.id));
+    const current=await stats();
+    const capacity={count:current.count,headroom:Math.max(0,(await effectiveByteLimit(current.bytes))-current.bytes)};
+    const pending=sources.filter(src=>analysisCanResume(src,capacity)&&!analysisResumeSourceIds.has(src.id)&&!opfsWriteJobs.has(opfsFileName(src.id,src.sourceIncarnation))&&analysisLocalBlocked.get(src.id)!==sourceJobVersion(src.id));
+    const future=sources.filter(src=>src.analysisPending&&!src.analysisRetryBlocked&&Number(src.analysisRetryAfter)>Date.now()).map(src=>Number(src.analysisRetryAfter));
+    if(epoch!==deckJobEpoch||deckClearInProgress)return;
+    if(future.length)scheduleAnalysisRetry(Math.min(...future));
     if(!pending.length)return;
     const jobs=[];
     for(const src of pending){
-      const file=await getOpfsResumeFile(src);
-      if(file){
-        jobs.push({src,file});
-      }else{
-        const patch={analysisResuming:false,resumeNeedsFile:true,opfsReady:false};
-        await updateSourceRecord(src.id,patch);
-        patchSourceProgressState(src.id,patch);
-      }
+      const version=sourceJobVersion(src.id),incarnation=src.sourceIncarnation??null;
+      const file=await withSourceFileLock(src.id,async()=>{
+        const latest=await sourceRecord(src.id);
+        if(!sourceMatches(latest,incarnation)||!latest.analysisPending||version!==sourceJobVersion(src.id))return null;
+        const original=await getOpfsResumeFile(latest);
+        if(original)return original;
+        // With Web Locks an active writer would still hold this lock.
+        if(latest.opfsWriting&&!navigator.locks?.request)return null;
+        if(latest.opfsWriting)await removeOpfsForSource(src.id,incarnation);
+        const patch={analysisResuming:false,resumeNeedsFile:true,opfsReady:false,opfsWriting:false};
+        if(await updateSourceRecord(src.id,patch,{version,incarnation}))patchSourceProgressState(src.id,patch);
+        return null;
+      });
+      if(version!==sourceJobVersion(src.id)||!sourceMatches(await sourceRecord(src.id),incarnation))continue;
+      if(file)jobs.push({src,file,version,incarnation});
     }
     if(!jobs.length){renderDeck().catch(()=>{});return;}
     jobs.forEach(x=>analysisResumeSourceIds.add(x.src.id));
     analysisResumeQueue=analysisResumeQueue.then(async()=>{
-      for(const {src,file} of jobs){
-        if(processing){
+      for(const {src,file,version,incarnation} of jobs){
+        let exists=false;
+        try{
+          const current=await sourceRecord(src.id);
+          exists=sourceMatches(current,incarnation)&&current.analysisPending;
+        }catch(err){console.warn('analysis source lookup failed',err);}
+        if(processing||deckTransferBusy||version!==sourceJobVersion(src.id)||!exists){
+          if(deckTransferBusy)deckTransferResumeDeferred=true;
           analysisResumeSourceIds.delete(src.id);
           continue;
         }
@@ -1011,18 +1156,21 @@ async function resumeInterruptedAnalyses(){
         fileInput.disabled=true;
         try{
           const patch={analysisResuming:true,resumeNeedsFile:false};
-          await updateSourceRecord(src.id,patch);
+          const updated=await updateSourceRecord(src.id,patch,{version,incarnation}).catch(err=>{
+            analysisLocalBlocked.set(src.id,version);
+            throw err;
+          });
+          if(!updated)continue;
           patchSourceProgressState(src.id,patch);
           deckNotice.textContent='前回中断した動画のシーン分析を自動再開しています…';
           deckNotice.className='note deckNotice';
-          const r=await extractOne(file,1,1,{skipResumeCopy:true,resumeSourceId:src.id});
+          const r=await extractOne(file,1,1,{skipResumeCopy:true,resumeSourceId:src.id,version,incarnation});
           if(r?.backgroundJob)enqueueBackgroundJobs([r.backgroundJob]);
           deckNotice.textContent='前回中断した動画の分析を再開しました。仕上げ処理を続けています。';
           deckNotice.className='note deckNotice ok';
         }catch(err){
           console.warn('analysis resume failed',err);
-          const retries=(Number(src.analysisRetryCount)||0)+1;
-          await updateSourceRecord(src.id,{analysisResuming:false,analysisRetryCount:retries,analysisLastError:String(err?.message||err)});
+          // extractOne records the failure once, using the latest retry count.
         }finally{
           processing=false;
           fileInput.disabled=false;
@@ -1030,9 +1178,16 @@ async function resumeInterruptedAnalyses(){
           renderDeck().catch(()=>{});
         }
       }
-    }).catch(err=>console.warn('analysis resume queue failed',err));
+    }).catch(err=>console.warn('analysis resume queue failed',err)).finally(()=>{
+      jobs.forEach(({src})=>analysisResumeSourceIds.delete(src.id));
+      resumeInterruptedAnalyses().catch(console.warn);
+    });
   }finally{
     analysisResumeScanning=false;
+    if(analysisResumeRescan){
+      analysisResumeRescan=false;
+      resumeInterruptedAnalyses().catch(console.warn);
+    }
   }
 }
 
@@ -1048,20 +1203,55 @@ function waitForMediaEvent(el,name,timeout=10000){
   if(name==='loadedmetadata'&&el.readyState>=1)return Promise.resolve();
   return new Promise((resolve,reject)=>{
     const done=()=>{cleanup();resolve();};
-    const fail=()=>{cleanup();reject(new Error('background video '+name+' failed'));};
+    const fail=()=>{cleanup();reject(deckJobError([3,4].includes(el.error?.code)?'invalid':'temporary','background video '+name+' failed'));};
     const timer=setTimeout(()=>{cleanup();reject(new Error('background video '+name+' timeout'));},timeout);
     const cleanup=()=>{clearTimeout(timer);el.removeEventListener(name,done);el.removeEventListener('error',fail);};
     el.addEventListener(name,done,{once:true});
     el.addEventListener('error',fail,{once:true});
   });
 }
-async function backgroundSeekTo(v,time){
-  const safe=Math.max(0,Math.min((Number(v.duration)||.05)-.04,Number(time)||0));
-  if(Math.abs((Number(v.currentTime)||0)-safe)>.02){
-    v.currentTime=safe;
-    try{await waitForMediaEvent(v,'seeked',6000);}catch(e){}
+function checkDeckVideo(v){
+  if(!Number.isFinite(v.duration)||v.duration<=0||!(v.videoWidth>0)||!(v.videoHeight>0))throw deckJobError('invalid','動画の長さまたは画像を取得できません');
+}
+async function waitForDeckFrame(v,timeout=6000){
+  const deadline=Date.now()+timeout;
+  while((v.seeking||v.readyState<2)&&!v.error&&Date.now()<deadline){
+    await new Promise(resolve=>setTimeout(resolve,40));
   }
+}
+async function backgroundSeekTo(v,time,{exploration=false}={}){
+  checkDeckVideo(v);
+  const target=typeof time==='number'||(typeof time==='string'&&time.trim())?Number(time):NaN;
+  if(!Number.isFinite(target))throw deckJobError('invalid','動画の再生位置が不正です');
+  const safe=Math.max(0,Math.min(v.duration-.04,target));
+  if(Math.abs(v.currentTime-safe)>.02){
+    v.currentTime=safe;
+    await waitForMediaEvent(v,'seeked',6000);
+  }else if(v.seeking)await waitForMediaEvent(v,'seeked',6000);
+  else if(v.readyState<2)v.currentTime=safe;
+  // loadeddata only fires for the initial frame. A completed seek can
+  // still be decoding, especially for local videos on WebKit.
+  if(v.seeking||v.readyState<2)await waitForDeckFrame(v);
   await new Promise(r=>setTimeout(r,24));
+  checkDeckVideo(v);
+  if(v.error)throw deckJobError([3,4].includes(v.error.code)?'invalid':'temporary','動画のシークに失敗しました');
+  const landed=Number(v.currentTime);
+  if(v.seeking||v.readyState<2||!Number.isFinite(landed)||landed<0||landed>v.duration+.05)
+    throw deckJobError('temporary','動画のシークに失敗しました');
+  // Initial exploration selects the frame that actually landed, not an exact
+  // pre-existing moment. Finalization still rejects a grossly different time.
+  // A non-zero initial PTS / VFR can legitimately land beyond the first request.
+  const tolerance=safe<.5?.5:.35;
+  if(!exploration&&Math.abs(landed-safe)>tolerance)
+    throw deckJobError('temporary','動画のシークに失敗しました');
+  return landed;
+}
+async function captureAnalysisCandidate(v,canvas,cx,smallCtx,time){
+  const landed=await backgroundSeekTo(v,time,{exploration:true});
+  cx.drawImage(v,0,0,canvas.width,canvas.height);
+  const dataUrl=canvas.toDataURL('image/jpeg',.84);
+  if(!validDeckImage(dataUrl))throw deckJobError('temporary','有効な写真を取得できません');
+  return {time:landed,dataUrl,...descriptorAndQuality(canvas,smallCtx)};
 }
 async function captureDeckImageBackground(v,canvas,cx,time){
   await backgroundSeekTo(v,time);
@@ -1073,10 +1263,17 @@ async function captureDeckImageBackground(v,canvas,cx,time){
   cx.drawImage(v,0,0,canvas.width,canvas.height);
   let dataUrl=canvas.toDataURL('image/webp',.82);
   if(!dataUrl.startsWith('data:image/webp'))dataUrl=canvas.toDataURL('image/jpeg',.82);
+  if(!validDeckImage(dataUrl))throw deckJobError('temporary','有効な写真を取得できません');
   return {dataUrl,width:canvas.width,height:canvas.height,size:approxDataUrlBytes(dataUrl)};
 }
 async function captureReplayBurstBackground(v,canvas,cx,targetTime){
+  checkDeckVideo(v);
   const timing=replayTiming(targetTime,v.duration);
+  const firstSeekable=v.seekable?.length?v.seekable.start(0):0;
+  if(firstSeekable>timing.start&&firstSeekable<timing.end){
+    timing.start=firstSeekable;
+    timing.span=Math.max(.04,timing.end-timing.start);
+  }
   const vw=Math.max(1,v.videoWidth||1),vh=Math.max(1,v.videoHeight||1);
   const scale=Math.min(1,REPLAY_EDGE/Math.max(vw,vh));
   canvas.width=Math.max(2,Math.round(vw*scale));
@@ -1089,31 +1286,39 @@ async function captureReplayBurstBackground(v,canvas,cx,targetTime){
     cx.drawImage(v,0,0,canvas.width,canvas.height);
     let dataUrl=canvas.toDataURL('image/webp',REPLAY_QUALITY);
     if(!dataUrl.startsWith('data:image/webp'))dataUrl=canvas.toDataURL('image/jpeg',REPLAY_QUALITY);
+    if(!validDeckImage(dataUrl))throw deckJobError('temporary','有効なリプレイ画像を取得できません');
     frames.push(dataUrl);
     bytes+=approxDataUrlBytes(dataUrl);
   }
   if(timing.mode==='reverse')frames.reverse();
   return {frames,mode:timing.mode,span:timing.span,bytes,width:canvas.width,height:canvas.height,count:frames.length};
 }
-async function storeBackgroundImage(frameId,stored){
-  const db=await openDB();
+async function storeBackgroundImage(sourceId,frameId,stored,version=sourceJobVersion(sourceId),incarnation){
+  if(!validDeckImage(stored?.dataUrl)||!(stored.width>0&&stored.height>0&&stored.size>0))return false;
   let frameFound=false;
+  await withDeckMutation(async()=>{
+  const db=await openDB();
   await new Promise((res,rej)=>{
-    const tx=db.transaction(FRAME_STORE,'readwrite',{durability:'strict'});
+    const tx=db.transaction([SOURCE_STORE,FRAME_STORE],'readwrite',{durability:'strict'});
     const fs=tx.objectStore(FRAME_STORE);
     const req=fs.get(frameId);
     req.onsuccess=()=>{
       const fr=req.result;
-      if(!fr)return;
+      if(!fr||fr.sourceVideoId!==sourceId||!fr.imagePending)return;
+      const source=tx.objectStore(SOURCE_STORE).get(sourceId);
+      source.onsuccess=()=>{
+      if(!sourceMatches(source.result,incarnation)||version!==sourceJobVersion(sourceId))return;
       frameFound=true;
       fs.put({...fr,
         imageData:stored.dataUrl,width:stored.width,height:stored.height,
         imageSize:stored.size,imagePending:false
       });
+      };
     };
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
   });
-  if(!frameFound)return false;
+  });
+  if(!frameFound||version!==sourceJobVersion(sourceId))return false;
   const ids=activeCreation?.deckCandidateIds||[];
   for(let i=0;i<ids.length;i++){
     if(ids[i]!==frameId||!activeCreation?.frames)continue;
@@ -1126,16 +1331,24 @@ async function storeBackgroundImage(frameId,stored){
 }
 // Resume videos are deleted after these writes complete; request a disk flush
 // before completion rather than Chrome's default relaxed durability.
-async function storeBackgroundReplay(sourceId,frameId,replay){
-  const db=await openDB();
+async function storeBackgroundReplay(sourceId,frameId,replay,version=sourceJobVersion(sourceId),incarnation){
+  if(!Array.isArray(replay?.frames)||replay.frames.length<2||!replay.frames.every(validDeckImage))return false;
   let frameFound=false;
+  await withDeckMutation(async()=>{
+  const db=await openDB();
   await new Promise((res,rej)=>{
-    const tx=db.transaction([FRAME_STORE,REPLAY_STORE],'readwrite',{durability:'strict'});
+    const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE],'readwrite',{durability:'strict'});
     const fs=tx.objectStore(FRAME_STORE),rs=tx.objectStore(REPLAY_STORE);
     const req=fs.get(frameId);
     req.onsuccess=()=>{
       const fr=req.result;
-      if(!fr)return;
+      if(!fr||fr.sourceVideoId!==sourceId)return;
+      const source=tx.objectStore(SOURCE_STORE).get(sourceId);
+      source.onsuccess=()=>{
+      if(!sourceMatches(source.result,incarnation)||version!==sourceJobVersion(sourceId))return;
+      const old=rs.get(frameId);
+      old.onsuccess=()=>{
+      if(version!==sourceJobVersion(sourceId)||old.result?.frames?.length>=2)return;
       frameFound=true;
       fs.put({...fr,
         replayMode:replay.mode,replaySpan:replay.span,replaySize:replay.bytes,
@@ -1147,10 +1360,13 @@ async function storeBackgroundReplay(sourceId,frameId,replay){
         width:replay.width,height:replay.height,frameCount:replay.count,
         quality:REPLAY_QUALITY,edge:REPLAY_EDGE,size:replay.bytes,createdAt:Date.now()
       });
+      };
+      };
     };
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
   });
-  if(!frameFound)return false;
+  });
+  if(!frameFound||version!==sourceJobVersion(sourceId))return false;
   const ids=activeCreation?.deckCandidateIds||[];
   for(let i=0;i<ids.length;i++){
     if(ids[i]!==frameId)continue;
@@ -1159,25 +1375,26 @@ async function storeBackgroundReplay(sourceId,frameId,replay){
   }
   return true;
 }
-async function refreshSourceStorage(sourceId){
-  const [frames,sources]=await Promise.all([framesForSource(sourceId),getAll(SOURCE_STORE)]);
-  const src=sources.find(x=>x.id===sourceId);
-  if(!src)return null;
-  const imageReadyCount=frames.filter(x=>!x.imagePending).length;
-  const replayReadyCount=frames.filter(x=>Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0).length;
-  const patch={
-    storageBytes:frames.reduce((n,x)=>n+(Number(x.imageSize)||0)+(Number(x.replaySize)||0),0)+(Number(src.thumbnailSize)||0),
-    imageReadyCount,imagePending:Math.max(0,frames.length-imageReadyCount),
-    replayReadyCount,replayPending:Math.max(0,frames.length-replayReadyCount)
-  };
-  await updateSourceRecord(sourceId,patch);
-  patchSourceProgressState(sourceId,patch);
-  return patch;
+async function refreshSourceStorage(sourceId,version=sourceJobVersion(sourceId),incarnation){
+  const saved=await updateSourceRecord(sourceId,(src,frames)=>{
+    const imageReadyCount=frames.filter(x=>!x.imagePending).length;
+    const replayReadyCount=frames.filter(x=>Number(x.replayFrameCount)>=2&&Number(x.replaySize)>0).length;
+    return {candidateCount:frames.length,
+      storageBytes:frames.reduce((n,x)=>n+(Number(x.imageSize)||approxDataUrlBytes(x.imageData))+(Number(x.replaySize)||0),0)+(Number(src.thumbnailSize)||0),
+      imageReadyCount,imagePending:Math.max(0,frames.length-imageReadyCount),
+      replayReadyCount,replayPending:Math.max(0,frames.length-replayReadyCount)};
+  },{readFrames:true,version,incarnation});
+  if(saved)patchSourceProgressState(sourceId,saved);
+  return saved;
 }
 async function runBackgroundMediaJob(job){
   if(!job?.file||!job.targets?.length)return;
+  const version=job.version??sourceJobVersion(job.sourceId);
+  const source=await sourceRecord(job.sourceId);
+  if(version!==sourceJobVersion(job.sourceId)||!sourceMatches(source,job.incarnation))return;
+  const incarnation=source.sourceIncarnation??null;
   const v=document.createElement('video');
-  v.muted=true;v.playsInline=true;v.preload='metadata';
+  v.muted=true;v.playsInline=true;v.preload='auto';
   const canvas=document.createElement('canvas');
   const cx=canvas.getContext('2d');
   const url=URL.createObjectURL(job.file);
@@ -1186,32 +1403,46 @@ async function runBackgroundMediaJob(job){
     await waitForMediaEvent(v,'loadedmetadata',10000);
     let currentBytes=(await stats()).bytes;
     const byteLimit=await effectiveByteLimit(currentBytes);
-    for(const target of job.targets){
+    checkDeckVideo(v);
+    const remaining=job.targets.map(target=>({target,retry:false}));
+    for(const {target,retry} of remaining){
+      await waitForDeckTransfer();
+      checkSourceJob(job.sourceId,version);
+      if(!sourceMatches(await sourceRecord(job.sourceId),incarnation))return;
       if(!document.hidden&&typeof requestIdleCallback==='function'){
         await new Promise(r=>requestIdleCallback(()=>r(),{timeout:180}));
       }
-      if(target.needImage){
-        const stored=await captureDeckImageBackground(v,canvas,cx,target.time);
-        const oldSize=Number(target.imageSize)||0;
-        const delta=Math.max(0,stored.size-oldSize);
-        if(currentBytes+delta<=byteLimit){
-          const saved=await storeBackgroundImage(target.id,stored);
-          if(saved){currentBytes+=delta;target.imageSize=stored.size;target.needImage=false;}
+      try{
+        if(target.needImage){
+          const stored=await captureDeckImageBackground(v,canvas,cx,target.time);
+          const oldSize=Number(target.imageSize)||0;
+          const delta=Math.max(0,stored.size-oldSize);
+          if(currentBytes+delta<=byteLimit){
+            const saved=await storeBackgroundImage(job.sourceId,target.id,stored,version,incarnation);
+            if(saved){currentBytes+=delta;target.imageSize=stored.size;target.needImage=false;}
+          }
         }
-      }
-      if(target.needReplay){
-        const replay=await captureReplayBurstBackground(v,canvas,cx,target.time);
-        if(currentBytes+replay.bytes<=byteLimit){
-          const saved=await storeBackgroundReplay(job.sourceId,target.id,replay);
-          if(saved){currentBytes+=replay.bytes;target.needReplay=false;}
+        if(target.needReplay){
+          const replay=await captureReplayBurstBackground(v,canvas,cx,target.time);
+          if(currentBytes+replay.bytes<=byteLimit){
+            const saved=await storeBackgroundReplay(job.sourceId,target.id,replay,version,incarnation);
+            if(saved){currentBytes+=replay.bytes;target.needReplay=false;}
+          }
         }
+      }catch(err){
+        // A local seek/capture failure must not suppress the remaining moments.
+        // The failed target remains pending; its source cannot be cleaned up.
+        if(analysisFailureKind(err)!=='temporary')throw err;
+        console.warn('background moment remains pending',target.id,err);
+        if(!retry)remaining.push({target,retry:true});
       }
-      await refreshSourceStorage(job.sourceId).catch(()=>{});
+      await refreshSourceStorage(job.sourceId,version,incarnation).catch(()=>{});
     }
-    await refreshSourceStorage(job.sourceId);
-    await cleanupSourceOpfsIfComplete(job.sourceId);
+    checkSourceJob(job.sourceId,version);
+    await refreshSourceStorage(job.sourceId,version,incarnation);
+    await cleanupSourceOpfsIfComplete(job.sourceId,version,incarnation);
     const activeIds=new Set(activeCreation?.deckCandidateIds||[]);
-    if(activeCreation?.id&&job.targets.some(x=>activeIds.has(x.id))){
+    if(version===sourceJobVersion(job.sourceId)&&sourceMatches(await sourceRecord(job.sourceId),incarnation)&&activeCreation?.id&&job.targets.some(x=>activeIds.has(x.id))){
       try{
         const alreadySaved=typeof dbGet==='function'?await dbGet(activeCreation.id):null;
         if(alreadySaved&&typeof persistCreation==='function')await persistCreation(activeCreation);
@@ -1220,34 +1451,72 @@ async function runBackgroundMediaJob(job){
   }catch(err){
     console.warn('background media save failed',err);
   }finally{
-    await refreshSourceStorage(job.sourceId).catch(()=>{});
-    await cleanupSourceOpfsIfComplete(job.sourceId).catch(()=>{});
     try{v.pause();v.removeAttribute('src');v.load();}catch(e){}
     URL.revokeObjectURL(url);
+    if(version===sourceJobVersion(job.sourceId)){
+      await refreshSourceStorage(job.sourceId,version,incarnation).catch(()=>{});
+      await cleanupSourceOpfsIfComplete(job.sourceId,version,incarnation).catch(()=>{});
+    }
   }
 }
 function enqueueBackgroundJobs(jobs){
-  const pending=(jobs||[]).filter(x=>x?.sourceId&&x?.targets?.some(t=>t.needImage||t.needReplay)&&!queuedSourceIds.has(x.sourceId));
+  const pending=[];
+  for(const job of jobs||[]){
+    if(!job?.sourceId||!job.targets?.some(target=>target.needImage||target.needReplay))continue;
+    const name=opfsFileName(job.sourceId,job.incarnation);
+    if(queuedSourceJobs.has(name))continue;
+    job.version=job.version??sourceJobVersion(job.sourceId);
+    queuedSourceJobs.set(name,job);
+    pending.push({name,job});
+  }
   if(!pending.length)return;
-  pending.forEach(x=>queuedSourceIds.add(x.sourceId));
+  const release=({name,job})=>{if(queuedSourceJobs.get(name)===job)queuedSourceJobs.delete(name);};
   backgroundQueue=backgroundQueue.then(async()=>{
-    for(const job of pending){
-      try{await runBackgroundMediaJob(job);}
-      finally{queuedSourceIds.delete(job.sourceId);}
+    for(const entry of pending){
+      try{await runBackgroundMediaJob(entry.job);}
+      finally{release(entry);}
     }
     await renderDeck().catch(()=>{});
   }).catch(err=>{
-    pending.forEach(x=>queuedSourceIds.delete(x.sourceId));
+    pending.forEach(release);
     console.warn('background media queue failed',err);
   });
 }
 
-window.__memoryDeckReplayFile=sourceId=>liveReplaySourceFiles.get(sourceId)||null;
+window.__memoryDeckReplayFile=async sourceId=>{
+  const live=liveReplaySourceFiles.get(sourceId);
+  if(!live)return null;
+  const src=await sourceRecord(sourceId).catch(err=>{
+    console.warn('replay source lookup failed',err);
+    return null;
+  });
+  return sourceMatches(src,live.incarnation)?live.file:null;
+};
+const replayJobs=new Map();
 window.__memoryDeckEnsureReplay=async(candidateId,sourceId,targetTime)=>{
+  if(!candidateId||!sourceId)return null;
+  const source=await sourceRecord(sourceId);
+  if(!source)return window.__memoryDeckLoadReplay(candidateId);
+  const key=JSON.stringify([sourceId,candidateId,source.sourceIncarnation??null]);
+  if(replayJobs.has(key))return replayJobs.get(key);
+  const work=ensureDeckReplay(candidateId,source,targetTime).finally(()=>{
+    replayJobs.delete(key);
+  });
+  replayJobs.set(key,work);
+  return work;
+};
+async function ensureDeckReplay(candidateId,source,targetTime){
+  const sourceId=source.id;
   const saved=await window.__memoryDeckLoadReplay(candidateId);
   if(Array.isArray(saved?.frames)&&saved.frames.length>=2)return saved;
-  const file=liveReplaySourceFiles.get(sourceId);
-  if(!file||!candidateId)return saved;
+  const version=sourceJobVersion(sourceId);
+  const incarnation=source.sourceIncarnation??null;
+  const live=liveReplaySourceFiles.get(sourceId);
+  const file=live&&(live.incarnation??null)===incarnation?live.file:await withSourceFileLock(sourceId,async()=>{
+    const latest=await sourceRecord(sourceId);
+    return sourceMatches(latest,incarnation)?getOpfsResumeFile(latest):null;
+  });
+  if(!file||version!==sourceJobVersion(sourceId))return saved;
   const v=document.createElement('video');
   v.muted=true;v.playsInline=true;v.preload='auto';
   const url=URL.createObjectURL(file);
@@ -1261,7 +1530,13 @@ window.__memoryDeckEnsureReplay=async(candidateId,sourceId,targetTime)=>{
     if(!Array.isArray(replay.frames)||replay.frames.length<2)return saved;
     // Do not delay export if persistence fails (for example because the user
     // has reached the browser's storage quota).
-    await storeBackgroundReplay(sourceId,candidateId,replay).catch(err=>console.warn('replay cache save failed',err));
+    if(version!==sourceJobVersion(sourceId)||!sourceMatches(await sourceRecord(sourceId),incarnation))return saved;
+    try{
+      if(await storeBackgroundReplay(sourceId,candidateId,replay,version,incarnation)){
+        await refreshSourceStorage(sourceId,version,incarnation);
+        await cleanupSourceOpfsIfComplete(sourceId,version,incarnation);
+      }
+    }catch(err){console.warn('replay cache save failed',err);}
     return replay;
   }catch(err){
     console.warn('on-demand slow replay capture failed',err);
@@ -1270,7 +1545,7 @@ window.__memoryDeckEnsureReplay=async(candidateId,sourceId,targetTime)=>{
     try{v.pause();v.removeAttribute('src');v.load();}catch(e){}
     URL.revokeObjectURL(url);
   }
-};
+}
 
 window.__memoryDeckLoadReplay=async candidateId=>{
   if(!candidateId)return null;
@@ -1282,33 +1557,66 @@ window.__memoryDeckLoadReplay=async candidateId=>{
   });
 };
 async function extractOne(file,overallIndex,total,options={}){
-  await waitUntilVisible();
-  progressText.textContent='動画 '+overallIndex+' / '+total+' を読み込んでいます…';
-  await loadVideo(file);
-  setupCanvas();
-  const duration=video.duration;
+  const job={id:options.resumeSourceId||null,version:options.version??sourceJobVersion(options.resumeSourceId),epoch:deckJobEpoch,incarnation:options.incarnation};
+  const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';
+  const canvas=document.createElement('canvas'),small=document.createElement('canvas');small.width=small.height=28;
+  const cx=canvas.getContext('2d',{willReadFrequently:true}),smallCtx=small.getContext('2d',{willReadFrequently:true});
+  const url=URL.createObjectURL(file);
+  try{
+    await waitUntilVisible();checkSourceJob(job.id,job.version,job.epoch);
+    progressText.textContent='動画 '+overallIndex+' / '+total+' を読み込んでいます…';
+    v.src=url;v.load();await waitForMediaEvent(v,'loadedmetadata',10000);checkDeckVideo(v);
+    const scale=Math.min(1,420/v.videoWidth);
+    canvas.width=Math.max(2,Math.round(v.videoWidth*scale));canvas.height=Math.max(2,Math.round(v.videoHeight*scale));
+    return await extractOneUsingVideo(file,overallIndex,total,options,job,v,canvas,cx,smallCtx);
+  }catch(err){
+    if(job.id)await recordAnalysisFailure(job.id,job.version,err,job.incarnation).catch(failure=>{
+      if(job.version===sourceJobVersion(job.id))analysisLocalBlocked.set(job.id,job.version);
+      console.warn('analysis failure state could not be saved',failure);
+    });
+    throw err;
+  }finally{
+    try{v.pause();v.removeAttribute('src');v.load();}catch(e){}
+    URL.revokeObjectURL(url);
+  }
+}
+async function extractOneUsingVideo(file,overallIndex,total,options,job,v,canvas,cx,smallCtx){
+  const duration=v.duration;
   const resumeById=options.resumeSourceId
     ? (await getAll(SOURCE_STORE)).find(x=>x.id===options.resumeSourceId)||null
     : null;
+  if(options.resumeSourceId&&!sourceMatches(resumeById,job.incarnation))throw deckJobError('cancelled','動画は削除されました');
+  checkSourceJob(job.id,job.version,job.epoch);
   const fingerprint=resumeById?.fingerprint||hashString([file.name,file.size,file.lastModified,Math.round(duration*1000)].join('|'));
   const existing=resumeById||await existingSource(fingerprint);
   let resumeAnalysisSource=null;
   if(existing){
+    const existingVersion=sourceJobVersion(existing.id),incarnation=existing.sourceIncarnation??null;
     const own=await framesForSource(existing.id);
+    checkSourceJob(existing.id,existingVersion,job.epoch);
+    if(!sourceMatches(await sourceRecord(existing.id),incarnation))throw deckJobError('cancelled','動画は削除されました');
     if(!own.length&&existing.analysisPending){
       resumeAnalysisSource=existing;
-      if(!options.skipResumeCopy)persistSourceFileForResume(file,existing.id).catch(()=>{});
+      job.id=existing.id;job.version=options.version??sourceJobVersion(existing.id);
+      job.incarnation=incarnation;
     }else{
       const pending=pendingTargetsFromFrames(own);
-      if(pending.length&&!options.skipResumeCopy)persistSourceFileForResume(file,existing.id).catch(()=>{});
+      if(pending.length&&!options.skipResumeCopy)persistSourceFileForResume(file,existing.id,incarnation).catch(()=>{});
       return {
-        duplicate:true,name:file.name,count:0,sourceId:existing.id,
-        backgroundJob:pending.length?{file,sourceId:existing.id,targets:pending}:null
+        duplicate:true,name:file.name,count:0,sourceId:existing.id,incarnation,
+        backgroundJob:pending.length?{file,sourceId:existing.id,targets:pending,version:existingVersion,incarnation}:null
       };
     }
   }
   const before=await stats();
   const sourceId=resumeAnalysisSource?.id||('s'+Date.now().toString(36)+hashString(fingerprint+Math.random()));
+  job.id=sourceId;job.version=options.version??sourceJobVersion(sourceId);
+  job.incarnation=resumeAnalysisSource?.sourceIncarnation??null;
+  if(!options.skipResumeCopy)analysisLocalBlocked.delete(sourceId);
+  checkSourceJob(sourceId,job.version,job.epoch);
+  const room=Math.max(0,MAX_FRAMES-before.count);
+  if(!room)throw deckJobError('frames','思い出デッキは最大'+MAX_FRAMES+'個です');
+  if(await effectiveByteLimit(before.bytes)<=before.bytes)throw deckJobError('quota','デッキの保存容量が上限に達しています');
   const provisional={
     id:sourceId,fingerprint,
     fileName:resumeAnalysisSource?.fileName||file.name,
@@ -1316,24 +1624,31 @@ async function extractOne(file,overallIndex,total,options={}){
     lastModified:Number(resumeAnalysisSource?.lastModified)||file.lastModified,
     duration,addedAt:Number(resumeAnalysisSource?.addedAt)||Date.now(),candidateCount:0,storageBytes:0,
     analysisPending:true,analysisResuming:!!options.skipResumeCopy,
-    opfsName:opfsFileName(sourceId),opfsReady:!!resumeAnalysisSource?.opfsReady,
+    analysisRetryCount:options.skipResumeCopy?Number(resumeAnalysisSource?.analysisRetryCount)||0:0,analysisRetryBlocked:null,analysisRetryAfter:0,
+    opfsName:opfsFileName(sourceId,job.incarnation),opfsReady:!!resumeAnalysisSource?.opfsReady,
     opfsWriting:!!resumeAnalysisSource?.opfsWriting,resumeNeedsFile:false
   };
-  await saveSourceAndFrames({...resumeAnalysisSource,...provisional},[],[]);
-  if(!options.skipResumeCopy)persistSourceFileForResume(file,sourceId).catch(()=>{});
-  const room=Math.max(0,MAX_FRAMES-before.count);
-  if(!room)throw new Error('思い出デッキは最大'+MAX_FRAMES+'個です');
+  await saveSourceAndFrames(provisional,[],[],job,!resumeAnalysisSource);
+  if(!options.skipResumeCopy)persistSourceFileForResume(file,sourceId,job.incarnation).catch(()=>{});
   const target=Math.min(deckTargetCount(duration),room);
   const sampleCount=Math.min(70,Math.max(target*4,Math.ceil(duration*2.2)));
   const start=Math.min(.12,duration*.02),end=Math.max(start,duration-.06);
   const candidates=[];
+  let lastSampleFailure=null;
   for(let i=0;i<sampleCount;i++){
     await waitUntilVisible();
     const t=start+(end-start)*(sampleCount===1?0:i/(sampleCount-1));
     progressText.textContent='動画 '+overallIndex+' / '+total+' ・ 一瞬を探しています '+(i+1)+' / '+sampleCount;
     progressBar.style.width=(5+80*((overallIndex-1)+(i+1)/sampleCount)/total)+'%';
-    const c=await captureCandidate(t);
-    if(isUsableCandidate(c))candidates.push(c);
+    checkSourceJob(sourceId,job.version,job.epoch);
+    if(!sourceMatches(await sourceRecord(sourceId),job.incarnation))throw deckJobError('cancelled','動画は削除されました');
+    try{
+      const c=await captureAnalysisCandidate(v,canvas,cx,smallCtx,t);
+      if(isUsableCandidate(c))candidates.push(c);
+    }catch(err){
+      if(analysisFailureKind(err)!=='temporary')throw err;
+      lastSampleFailure=err;
+    }
   }
   const deduped=[];
   for(const c of candidates){
@@ -1342,17 +1657,21 @@ async function extractOne(file,overallIndex,total,options={}){
     deduped.push(c);
   }
   const picked=selectDiverseMoments(deduped.length?deduped:candidates,target);
-  if(!picked.length)throw new Error('保存できる一瞬を見つけられませんでした');
+  if(!picked.length){
+    // Do not classify a transient seek failure as permanent corruption.
+    if(lastSampleFailure)throw lastSampleFailure;
+    throw deckJobError('invalid','保存できる一瞬を見つけられませんでした');
+  }
   const details=computeAppealDetails(picked);
   const source={
     ...provisional,
-    analysisPending:false,analysisResuming:false,analysisCompletedAt:Date.now()
+    analysisPending:false,analysisResuming:false,analysisRetryCount:0,analysisRetryBlocked:null,analysisRetryAfter:0,analysisCompletedAt:Date.now()
   };
   const frames=[];
   let bytes=before.bytes;
   const byteLimit=await effectiveByteLimit(before.bytes);
-  const analysisWidth=Math.max(2,Number(captureCanvas.width)||2);
-  const analysisHeight=Math.max(2,Number(captureCanvas.height)||2);
+  const analysisWidth=canvas.width;
+  const analysisHeight=canvas.height;
   for(let i=0;i<picked.length;i++){
     const p=picked[i];
     progressText.textContent='動画 '+overallIndex+' / '+total+' ・ ルーレットを準備しています '+(i+1)+' / '+picked.length;
@@ -1372,7 +1691,7 @@ async function extractOne(file,overallIndex,total,options={}){
     });
     bytes+=imageSize;
   }
-  if(!frames.length)throw new Error('デッキの保存容量が上限に達しています');
+  if(!frames.length)throw deckJobError('quota','デッキの保存容量が上限に達しています');
   source.candidateCount=frames.length;
   const thumb=await makeSourceThumbnail(frames[0]?.imageData).catch(()=>null);
   if(thumb){
@@ -1387,12 +1706,13 @@ async function extractOne(file,overallIndex,total,options={}){
   source.replayPending=frames.length;
   source.replayReadyCount=0;
   source.replaySpec={edge:REPLAY_EDGE,frames:REPLAY_FRAME_COUNT,quality:REPLAY_QUALITY,seconds:REPLAY_SECONDS};
-  await saveSourceAndFrames(source,frames,[]);
+  await saveSourceAndFrames(source,frames,[],job);
+  checkSourceJob(sourceId,job.version,job.epoch);
   patchSourceProgressState(sourceId,source);
   return {
-    duplicate:false,name:file.name,count:frames.length,sourceId,
+    duplicate:false,name:file.name,count:frames.length,sourceId,incarnation:job.incarnation,
     backgroundJob:{
-      file,sourceId,
+      file,sourceId,version:job.version,incarnation:job.incarnation,
       targets:frames.map(x=>({id:x.id,time:x.timestamp,imageSize:x.imageSize,needImage:true,needReplay:true}))
     }
   };
@@ -1401,8 +1721,10 @@ async function requestPersistence(){
   if(!navigator.storage?.persist)return false;
   try{return await navigator.storage.persist();}catch(e){return false;}
 }
+window.__memoryDeckIsBusy=()=>deckTransferBusy||deckClearInProgress||processing||analysisResumeSourceIds.size>0;
 window.__memoryDeckHandleFiles=async(files,options={})=>{
-  if(processing||analysisResumeSourceIds.size||!files?.length)return;
+  if(window.__memoryDeckIsBusy())throw new Error('別の動画分析またはバックアップ・復元が実行中です');
+  if(!files?.length)return [];
   processing=true;
   fileInput.disabled=true;
   deckDrawBtn.disabled=true;
@@ -1413,22 +1735,29 @@ window.__memoryDeckHandleFiles=async(files,options={})=>{
   const errors=[];
   if(!options.gifOnly)liveReplaySourceFiles.clear();
   const batchSourceIds=[];
-  const backgroundJobs=[];
+  const backgroundJobs=[],batchEpoch=deckJobEpoch;
   try{
     for(let i=0;i<files.length;i++){
+      if(batchEpoch!==deckJobEpoch)break;
       try{
         const r=await extractOne(files[i],i+1,files.length);
-        if(r.sourceId){
+        if(batchEpoch!==deckJobEpoch)break;
+        if(r.sourceId&&sourceMatches(await sourceRecord(r.sourceId),r.incarnation)){
           batchSourceIds.push(r.sourceId);
           // A fresh (or duplicate) video remains readable for smooth MP4 export.
-          liveReplaySourceFiles.set(r.sourceId,files[i]);
+          liveReplaySourceFiles.set(r.sourceId,{file:files[i],incarnation:r.incarnation});
         }
-        if(r.backgroundJob)backgroundJobs.push(r.backgroundJob);
+        if(r.backgroundJob&&batchSourceIds.includes(r.sourceId))backgroundJobs.push(r.backgroundJob);
         if(r.duplicate)duplicates++;else added+=r.count;
       }catch(e){
         failed++;
         errors.push({name:files[i].name,error:e});
       }
+    }
+    if(batchEpoch!==deckJobEpoch)return [];
+    for(let i=batchSourceIds.length-1;i>=0;i--){
+      const id=batchSourceIds[i];
+      if(!sourceMatches(await sourceRecord(id),liveReplaySourceFiles.get(id)?.incarnation))batchSourceIds.splice(i,1);
     }
     requestPersistence().catch(()=>{});
     // Both entry points save into the same deckSources/deckFrames stores.
@@ -1477,44 +1806,64 @@ window.__memoryDeckHandleFiles=async(files,options={})=>{
     }
     enqueueBackgroundJobs(backgroundJobs);
     renderDeck().catch(()=>{});
+    if(options.gifOnly&&!batchSourceIds.length&&errors.length)throw errors[0].error;
     return batchSourceIds;
   }finally{
     processing=false;
     fileInput.disabled=false;
     fileInput.value='';
     renderDeck().catch(()=>{});
+    resumeInterruptedAnalyses().catch(console.warn);
   }
 };
 
-async function preparedDrawState(ids){
-  const allSet=new Set(ids);
-  const saved=(await metaGet('drawState'))||{};
-  let universe=(saved.universeIds||[]).filter(id=>allSet.has(id));
-  let remaining=(saved.remainingIds||[]).filter(id=>allSet.has(id));
-  const known=new Set(universe);
-  const fresh=ids.filter(id=>!known.has(id));
-  if(fresh.length){
-    universe=universe.concat(fresh);
-    remaining=shuffle(remaining.concat(fresh));
+function nextDeckDraw(saved,ids,allIds){
+  const valid=new Set(allIds);
+  const selected=new Set(ids.filter(id=>valid.has(id)));
+  if(!selected.size)return null;
+  const storedUniverse=Array.isArray(saved?.universeIds)?saved.universeIds:[];
+  const storedRemaining=Array.isArray(saved?.remainingIds)?saved.remainingIds:[];
+  const known=new Set(storedUniverse.filter(id=>valid.has(id)));
+  const fresh=[...selected].filter(id=>!known.has(id));
+  const remainingIds=[...new Set(storedRemaining.filter(id=>known.has(id)))];
+  remainingIds.push(...shuffle(fresh));
+  fresh.forEach(id=>known.add(id));
+  let cycle=Number.isSafeInteger(saved?.cycle)&&saved.cycle>=1?saved.cycle:1;
+  if(!remainingIds.some(id=>selected.has(id))){
+    remainingIds.push(...shuffle([...selected]));
+    cycle++;
   }
-  if(!remaining.length){
-    universe=ids.slice();
-    remaining=shuffle(ids);
-  }
-  const state={universeIds:universe,remainingIds:remaining,cycle:Number(saved.cycle)||1};
-  await metaPut('drawState',state);
-  return state;
+  const index=remainingIds.findIndex(id=>selected.has(id));
+  const [id]=remainingIds.splice(index,1);
+  return {id,state:{universeIds:[...known],remainingIds,cycle}};
 }
-window.__memoryDeckResolveStop=(creation,fallback,visible)=>{
-  const state=creation?.deckDrawState;
-  const ids=creation?.deckCandidateIds||[];
-  if(!state||!ids.length)return fallback;
-  const visibleIds=visible&&new Set([...visible].map(index=>ids[index]));
-  const id=drawNextRouletteCandidate(state,ids,visibleIds);
-  if(id===undefined)return fallback;
-  metaPut('drawState',state).catch(()=>{});
-  const ix=ids.indexOf(id);
-  return ix>=0?ix:fallback;
+window.__memoryDeckIsLiveCreation=creation=>liveDeckCreations.has(creation);
+window.__memoryDeckDetachHistoryPlayback=creation=>liveDeckCreations.delete(creation);
+window.__memoryDeckResolveStop=async(creation,isCurrent)=>{
+  if(!liveDeckCreations.has(creation))return undefined;
+  return withDeckMutation(async()=>{
+    if(!isCurrent())return undefined;
+    const db=await openDB();
+    return new Promise((resolve,reject)=>{
+      let index;
+      const tx=db.transaction([FRAME_STORE,META_STORE],'readwrite');
+      const meta=tx.objectStore(META_STORE);
+      const frameKeys=tx.objectStore(FRAME_STORE).getAllKeys();
+      const saved=meta.get('drawState');
+      let pending=2;
+      const draw=()=>{
+        if(--pending||!isCurrent())return;
+        const next=nextDeckDraw(saved.result?.value,creation.deckCandidateIds,frameKeys.result);
+        if(!next){index=null;return;}
+        index=creation.deckCandidateIds.indexOf(next.id);
+        meta.put({key:'drawState',value:next.state,updatedAt:Date.now()});
+      };
+      saved.onsuccess=frameKeys.onsuccess=draw;
+      tx.oncomplete=()=>resolve(index);
+      tx.onerror=()=>reject(tx.error);
+      tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
+    });
+  });
 };
 async function buildDeckCreation(sourceIds){
   const wanted=[...new Set(sourceIds||[])];
@@ -1523,16 +1872,15 @@ async function buildDeckCreation(sourceIds){
     Promise.all(wanted.map(id=>framesForSource(id))),
     getAll(SOURCE_STORE)
   ]);
-  const frames=frameGroups.flat();
+  const frames=frameGroups.flat().filter(frame=>frame.imageData);
   if(!frames.length)return null;
   const sourceNames=new Map(sources.map(x=>[x.id,sourceDisplayName(x)]));
   const ids=frames.map(x=>x.id);
-  const drawState=await preparedDrawState(ids);
   const mode=modeName();
   const selectedNames=[...new Set(frames.map(x=>sourceNames.get(x.sourceVideoId)||'動画'))];
   const hasPortrait=frames.some(x=>(Number(x.height)||0)>(Number(x.width)||0)*1.12);
   const allLandscape=frames.every(x=>(Number(x.width)||0)>(Number(x.height)||0)*1.12);
-  return {
+  const creation={
     id:'deck-'+Date.now(),
     title:selectedNames.length===1?selectedNames[0]:(selectedNames.length+'本の思い出おみくじ'),
     createdAt:Date.now(),updatedAt:Date.now(),sourceKey:null,mode,deckMode:true,storageFormat:'deck-ref-v1',
@@ -1545,21 +1893,37 @@ async function buildDeckCreation(sourceIds){
     deckSourceNames:frames.map(x=>sourceNames.get(x.sourceVideoId)||'動画'),
     deckReplayModes:frames.map(x=>x.replayMode||null),
     deckReplaySpans:frames.map(x=>Number(x.replaySpan)||0),
-    deckDrawState:drawState,
     deckPreferPortrait:hasPortrait,
     deckAllLandscape:allLandscape
   };
+  liveDeckCreations.add(creation);
+  return creation;
 }
 deckDrawBtn.addEventListener('click',async()=>{
-  if(processing)return;
-  const creation=await buildDeckCreation([...selectedSourceIds]);
-  if(!creation)return;
+  if(processing||deckStartInProgress)return;
   unlockAudio();
-  try{await persistCreation(creation);}catch(e){console.error('roulette history save failed',e);}
-  currentCreation=null;
-  preparePlay(creation);
+  deckStartInProgress=true;
+  deckDrawBtn.disabled=true;
+  const view=document.body.dataset.appView;
+  try{
+    const creation=await buildDeckCreation([...selectedSourceIds]);
+    if(!creation||document.body.dataset.appView!==view)return;
+    try{await persistCreation(creation);}catch(e){console.error('roulette history save failed',e);}
+    if(document.body.dataset.appView!==view)return;
+    currentCreation=null;
+    preparePlay(creation);
+  }finally{
+    deckStartInProgress=false;
+    updateSelectionStatus(lastDeckSources);
+  }
 });
-deckAddBtn?.addEventListener('click',()=>fileInput.click());
+deckAddBtn?.addEventListener('click',()=>{
+  if(fileInput.disabled||window.__memoryDeckIsBusy()){
+    alert('別の動画分析またはバックアップ・復元が実行中です');return;
+  }
+  fileInput.value='';
+  fileInput.click();
+});
 deckManageBtn?.addEventListener('click',()=>{
   if(!deckManage)return;
   deckManage.hidden=!deckManage.hidden;
@@ -1576,7 +1940,9 @@ function backupDateStamp(){
 async function storeKeys(store){
   const db=await openDB();
   return new Promise((res,rej)=>{
-    const r=db.transaction(store,'readonly').objectStore(store).getAllKeys();
+    const tx=db.transaction(store,'readonly');
+    tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
+    const r=tx.objectStore(store).getAllKeys();
     r.onsuccess=()=>res(r.result||[]);
     r.onerror=()=>rej(r.error);
   });
@@ -1584,7 +1950,9 @@ async function storeKeys(store){
 async function storeValue(store,key){
   const db=await openDB();
   return new Promise((res,rej)=>{
-    const r=db.transaction(store,'readonly').objectStore(store).get(key);
+    const tx=db.transaction(store,'readonly');
+    tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
+    const r=tx.objectStore(store).get(key);
     r.onsuccess=()=>res(r.result||null);
     r.onerror=()=>rej(r.error);
   });
@@ -1600,6 +1968,7 @@ async function backupWriter(filename){
       return {
         async write(text){await writable.write(text);},
         async close(){await writable.close();},
+        async abort(){await writable.abort();},
         direct:true
       };
     }catch(e){
@@ -1609,8 +1978,8 @@ async function backupWriter(filename){
   }
   const root=await opfsRoot();
   if(root){
+    const tempName='memory-moments-backup-export-'+Date.now()+'-'+Math.random().toString(36).slice(2)+'.mmrbackup';
     try{
-      const tempName='memory-moments-backup-export-'+Date.now()+'.mmrbackup';
       const handle=await root.getFileHandle(tempName,{create:true});
       const writable=await handle.createWritable();
       return {
@@ -1627,9 +1996,11 @@ async function backupWriter(filename){
             root.removeEntry(tempName).catch(()=>{});
           },120000);
         },
+        async abort(){try{await writable.abort();}finally{await root.removeEntry(tempName).catch(()=>{});}},
         direct:false
       };
     }catch(e){
+      await root.removeEntry(tempName).catch(()=>{});
       console.warn('OPFS backup staging unavailable; using memory fallback',e);
     }
   }
@@ -1644,42 +2015,167 @@ async function backupWriter(filename){
       document.body.appendChild(a);a.click();a.remove();
       setTimeout(()=>URL.revokeObjectURL(url),30000);
     },
+    async abort(){parts.length=0;},
     direct:false
   };
 }
-async function backupDeck(){
-  const [sourceKeys,frameKeys,replayKeys,drawState]=await Promise.all([
-    storeKeys(SOURCE_STORE),storeKeys(FRAME_STORE),storeKeys(REPLAY_STORE),metaGet('drawState')
-  ]);
-  if(!frameKeys.length){alert('バックアップする思い出デッキがありません。');return;}
-  const filename='memory-moments-deck-'+backupDateStamp()+'.mmrbackup';
-  let writer;
-  try{writer=await backupWriter(filename);}catch(e){if(e?.name==='AbortError')return;throw e;}
-  const total=sourceKeys.length+frameKeys.length+replayKeys.length;
-  let done=0;
-  const writeRecord=async(type,data)=>{
-    await writer.write(JSON.stringify({type,data})+'\n');
-    done++;
-    if(deckNotice&&done%10===0){
-      deckNotice.textContent='バックアップを書き出しています… '+done+' / '+total;
-      deckNotice.className='note deckNotice';
+// Both export and restore use one lock. No cross-tab exclusion is assumed when
+// Web Locks is absent; the final IDB snapshot check is still required.
+let deckTransferBusy=false,deckTransferResumeDeferred=false;
+const activeDeckMutations=new Set();
+let deckTransferRelease=null;
+async function waitForDeckTransfer(){
+  while(deckTransferBusy&&deckTransferRelease)await deckTransferRelease.promise;
+}
+async function withDeckMutation(operation){
+  // Never wait for a source-file lock from inside a deck mutation. If both
+  // locks are needed, acquire the source-file lock first.
+  // Do not insert an await between the idle check and admission to the drain set.
+  while(deckTransferBusy&&deckTransferRelease)await deckTransferRelease.promise;
+  const work=Promise.resolve().then(()=>navigator.locks?.request
+    ?navigator.locks.request(RESTORE_LOCK,{mode:'shared'},operation):operation());
+  activeDeckMutations.add(work);
+  try{return await work;}finally{activeDeckMutations.delete(work);}
+}
+async function withDeckTransfer(operation){
+  if(deckTransferBusy)throw new Error('バックアップまたは復元が実行中です');
+  if(typeof processing!=='undefined'&&processing)throw new Error('動画分析中です。完了してから再試行してください');
+  deckTransferBusy=true;
+  let release;
+  deckTransferRelease={promise:new Promise(resolve=>{release=resolve;})};
+  try{
+    await Promise.allSettled([...activeDeckMutations]);
+    if(navigator.locks?.request)return await navigator.locks.request(RESTORE_LOCK,{ifAvailable:true},lock=>{
+      if(!lock)throw new Error('別のタブでバックアップまたは復元が実行中です');
+      return operation(true);
+    });
+    return await operation(false);
+  }finally{
+    deckTransferBusy=false;
+    deckTransferRelease=null;release();
+    if(deckTransferResumeDeferred){
+      deckTransferResumeDeferred=false;
+      resumeInterruptedAnalyses().catch(err=>console.warn('analysis resume failed',err));
+      resumePendingBackgroundWork().catch(err=>console.warn('background resume failed',err));
     }
-  };
-  const header={
-    format:'memory-moments-roulette-deck-stream',version:4,exportedAt:new Date().toISOString(),
-    drawState,selectedSourceIds:[...selectedSourceIds],
-    counts:{sources:sourceKeys.length,frames:frameKeys.length,replays:replayKeys.length}
-  };
-  await writer.write(JSON.stringify(header)+'\n');
-  for(const key of sourceKeys){const value=await storeValue(SOURCE_STORE,key);if(value)await writeRecord('source',value);}
-  for(const key of frameKeys){const value=await storeValue(FRAME_STORE,key);if(value)await writeRecord('frame',value);}
-  for(const key of replayKeys){const value=await storeValue(REPLAY_STORE,key);if(value)await writeRecord('replay',value);}
-  await writer.write(JSON.stringify({type:'end'})+'\n');
-  await writer.close();
-  if(deckNotice){
-    deckNotice.textContent='バックアップを書き出しました。';
-    deckNotice.className='note deckNotice ok';
   }
+}
+// Synchronous SHA-256, using bounded UTF-8 chunks. No secure-context API is
+// required, and no pending digest retains records during the IDB cursor scan.
+const BACKUP_SHA256_K=new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+function backupDigest(text){
+  const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const w=new Uint32Array(64),tail=new Uint8Array(64),encoder=new TextEncoder();
+  const rot=(x,n)=>(x>>>n)|(x<<(32-n));
+  let used=0,total=0;
+  const block=(bytes,offset)=>{
+    for(let i=0;i<16;i++){const j=offset+i*4;w[i]=(bytes[j]<<24)|(bytes[j+1]<<16)|(bytes[j+2]<<8)|bytes[j+3];}
+    for(let i=16;i<64;i++){
+      const x=w[i-15],y=w[i-2];
+      w[i]=(w[i-16]+(rot(x,7)^rot(x,18)^(x>>>3))+w[i-7]+(rot(y,17)^rot(y,19)^(y>>>10)))>>>0;
+    }
+    let [a,b,c,d,e,f,g,z]=h;
+    for(let i=0;i<64;i++){
+      const t1=(z+(rot(e,6)^rot(e,11)^rot(e,25))+((e&f)^(~e&g))+BACKUP_SHA256_K[i]+w[i])>>>0;
+      const t2=((rot(a,2)^rot(a,13)^rot(a,22))+((a&b)^(a&c)^(b&c)))>>>0;
+      z=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+    }
+    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
+  };
+  for(let start=0;start<text.length;){
+    let end=Math.min(start+16384,text.length);
+    // Keep valid surrogate pairs together across UTF-8 encoding chunks.
+    if(end<text.length&&text.charCodeAt(end-1)>=0xd800&&text.charCodeAt(end-1)<=0xdbff&&text.charCodeAt(end)>=0xdc00&&text.charCodeAt(end)<=0xdfff)end--;
+    const bytes=encoder.encode(text.slice(start,end));start=end;total+=bytes.length;
+    let offset=0;
+    if(used){const n=Math.min(64-used,bytes.length);tail.set(bytes.subarray(0,n),used);used+=n;offset=n;if(used===64){block(tail,0);used=0;}}
+    for(;offset+64<=bytes.length;offset+=64)block(bytes,offset);
+    if(offset<bytes.length){tail.set(bytes.subarray(offset),used);used+=bytes.length-offset;}
+  }
+  tail[used++]=0x80;tail.fill(0,used);
+  if(used>56){block(tail,0);tail.fill(0);}
+  const view=new DataView(tail.buffer),bits=total*8;
+  view.setUint32(56,Math.floor(bits/0x100000000));view.setUint32(60,bits>>>0);
+  block(tail,0);
+  return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+}
+window.__memoryBackupDigest=backupDigest;
+const backupStores=()=>[SOURCE_STORE,FRAME_STORE,REPLAY_STORE];
+const backupRecordKey=(store,id)=>JSON.stringify([store,id]);
+async function verifyBackupSnapshot(expected,metadata){
+  const db=await openDB();
+  let failed=null,seen=0;
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction([...backupStores(),META_STORE],'readonly');
+    const abort=error=>{failed=error;try{tx.abort();}catch(e){reject(error);}};
+    for(const store of backupStores()){
+      const request=tx.objectStore(store).openCursor();
+      request.onsuccess=()=>{
+        try{
+          const c=request.result;if(!c)return;
+          const key=backupRecordKey(store,c.primaryKey);
+          if(!expected.has(key))throw new Error('バックアップ中にデータが変更されました');
+          // Finish and release each record before requesting the next one.
+          if(backupDigest(JSON.stringify(c.value))!==expected.get(key))throw new Error('バックアップ中にデータが変更されました');
+          seen++;c.continue();
+        }catch(error){abort(error);}
+      };
+    }
+    for(const [key,value] of metadata){
+      const request=tx.objectStore(META_STORE).get(key);
+      request.onsuccess=()=>{if(JSON.stringify(request.result||null)!==JSON.stringify(value))abort(new Error('バックアップ中に設定が変更されました'));};
+    }
+    tx.oncomplete=resolve;tx.onerror=()=>reject(failed||tx.error);tx.onabort=()=>reject(failed||tx.error||new Error('IndexedDB transaction aborted'));
+  });
+  if(seen!==expected.size)throw new Error('バックアップ中にデータが変更されました');
+}
+async function backupDeck(){
+  try{await withDeckTransfer(async()=>{
+    const [sourceKeys,frameKeys,replayKeys,drawRecord,selectionRecord]=await Promise.all([
+      storeKeys(SOURCE_STORE),storeKeys(FRAME_STORE),storeKeys(REPLAY_STORE),storeValue(META_STORE,'drawState'),storeValue(META_STORE,'selectedSourceIds')
+    ]);
+    if(!frameKeys.length){alert('バックアップする思い出デッキがありません。');return;}
+    const metadata=new Map([['drawState',drawRecord],['selectedSourceIds',selectionRecord]]);
+    const expected=new Map(),sourceIds=new Set(sourceKeys.map(String)),frameIds=new Set(frameKeys.map(String));
+    let writer;
+    try{writer=await backupWriter('memory-moments-deck-'+backupDateStamp()+'.mmrbackup');}
+    catch(e){if(e?.name==='AbortError')return;throw e;}
+    let committed=false,done=0;
+    try{
+      const total=sourceKeys.length+frameKeys.length+replayKeys.length;
+      const header={format:'memory-moments-roulette-deck-stream',version:4,exportedAt:new Date().toISOString(),
+        drawState:drawRecord?.value??null,selectedSourceIds:selectionRecord?.value??[...selectedSourceIds],
+        counts:{sources:sourceKeys.length,frames:frameKeys.length,replays:replayKeys.length}};
+      await writer.write(JSON.stringify(header)+'\n');
+      for(const [store,type,keys] of [[SOURCE_STORE,'source',sourceKeys],[FRAME_STORE,'frame',frameKeys],[REPLAY_STORE,'replay',replayKeys]]){
+        for(const key of keys){
+          const value=await storeValue(store,key);
+          if(!value||String(value.id)!==String(key)||type==='frame'&&!sourceIds.has(String(value.sourceVideoId))||type==='replay'&&!frameIds.has(String(key)))
+            throw new Error('バックアップの参照または件数が一致しません');
+          const serialized=JSON.stringify(value);
+          expected.set(backupRecordKey(store,key),backupDigest(serialized));
+          await writer.write('{"type":'+JSON.stringify(type)+',"data":'+serialized+'}\n');
+          done++;
+          if(deckNotice&&done%10===0){deckNotice.textContent='バックアップを書き出しています… '+done+' / '+total;deckNotice.className='note deckNotice';}
+        }
+      }
+      await verifyBackupSnapshot(expected,metadata);
+      await writer.write(JSON.stringify({type:'end'})+'\n');
+      await writer.close();committed=true;
+      if(deckNotice){deckNotice.textContent='バックアップを書き出しました。';deckNotice.className='note deckNotice ok';}
+    }finally{
+      if(!committed)await writer.abort().catch(error=>console.warn('backup cleanup failed',error));
+    }
+  });}catch(e){alert('バックアップできませんでした: '+(e?.message||e));}
 }
 async function validateBackupImage(data,allowMissing=false){
   if((data===null||data===undefined||data==='')&&allowMissing)return;
@@ -1690,130 +2186,89 @@ async function validateBackupImage(data,allowMissing=false){
   catch(e){throw new Error('バックアップに破損した画像があります');}
 }
 async function validateBackupMediaFrame(frame){
-  await validateBackupImage(frame.imageData,!!frame.imagePending);
+  await validateBackupImage(frame.imageData);
   if(Array.isArray(frame.replayFrames))for(const image of frame.replayFrames)await validateBackupImage(image);
 }
 async function validateBackupReplay(replay){
   if(!Array.isArray(replay.frames))throw new Error('バックアップに不正なリプレイがあります');
   for(const image of replay.frames)await validateBackupImage(image);
 }
-async function restoreDeckLegacy(file){
-  const text=await file.text();
-  const payload=JSON.parse(text);
+function normalizeRestoreId(id){
+  if((typeof id!=='string'&&typeof id!=='number')||!String(id)||typeof id==='number'&&!Number.isSafeInteger(id))throw new Error('バックアップに不正なIDがあります');
+  return String(id);
+}
+function normalizeRestoreHeader(header){
+  const state=header.drawState;
+  if(state!=null){
+    if(typeof state!=='object'||Array.isArray(state)||!Array.isArray(state.universeIds)||!Array.isArray(state.remainingIds))throw new Error('バックアップの抽選状態が不正です');
+    header.drawState={universeIds:[...new Set(state.universeIds.map(normalizeRestoreId))],remainingIds:[...new Set(state.remainingIds.map(normalizeRestoreId))],cycle:Number.isSafeInteger(Number(state.cycle))&&Number(state.cycle)>0?Number(state.cycle):1};
+    const universe=new Set(header.drawState.universeIds);
+    header.drawState.remainingIds=header.drawState.remainingIds.filter(id=>universe.has(id));
+  }
+  if(header.selectedSourceIds!=null){
+    if(!Array.isArray(header.selectedSourceIds))throw new Error('バックアップの選択状態が不正です');
+    header.selectedSourceIds=[...new Set(header.selectedSourceIds.map(normalizeRestoreId))];
+  }
+  return header;
+}
+function normalizeRestoreRecord(record){
+  if(!record||!['source','frame','replay'].includes(record.type))return record;
+  const data=record.data;
+  if(!data||typeof data!=='object'||Array.isArray(data))throw new Error('バックアップ内に不正なレコードがあります');
+  data.id=normalizeRestoreId(data.id);
+  if(record.type==='frame')data.sourceVideoId=normalizeRestoreId(data.sourceVideoId);
+  return record;
+}
+function restoreMediaBytes(declared,actual){return Math.max(Number.isFinite(Number(declared))&&Number(declared)>0?Number(declared):0,actual);}
+function replayActualBytes(replay){return replay.frames.reduce((n,image)=>n+approxDataUrlBytes(image),0);}
+async function restoreDeckLegacy(file,cleanupPrior){
+  const payload=JSON.parse(await file.text());
   if(payload?.format!=='memory-moments-roulette-deck'||!Array.isArray(payload.sources)||!Array.isArray(payload.frames))throw new Error('対応する思い出デッキのバックアップではありません');
-  const cur=await stats();
-  const existingFp=new Set(cur.sources.map(x=>x.fingerprint));
-  const backupReplays=Array.isArray(payload.replays)?payload.replays:[];
-  // Legacy restores were already transactional, but put() could silently
-  // replace records sharing an id with an existing, unrelated video.
-  // Detect collisions before opening the write transaction.
-  const existingSourceIds=new Set(cur.sources.map(x=>String(x.id)));
-  const newSourceIds=new Set();
+  // Match the historical additive restore contract: skip existing fingerprints
+  // and their frames, and ignore replay records without an accepted frame.
+  const cur=await stats(),existingFp=new Set(cur.sources.map(x=>x.fingerprint));
+  const sources=[],sourceIds=new Set(),frames=[],frameIds=new Set(),replays=[],replayIds=new Set();
   for(const src of payload.sources){
-    if(!src?.id)throw new Error('バックアップに不正な動画IDがあります');
-    if(existingFp.has(src.fingerprint))continue;
-    const id=String(src.id);
-    if(existingSourceIds.has(id)||newSourceIds.has(id))
-      throw new Error('バックアップの動画IDが既存データと重複しています');
-    newSourceIds.add(id);
+    const id=normalizeRestoreId(src?.id);
+    if(src.fingerprint&&existingFp.has(src.fingerprint))continue;
+    sources.push({...src,id});sourceIds.add(id);
   }
-  const incomingFrameIds=new Set();
-  const existingFrameIds=new Set((await storeKeys(FRAME_STORE)).map(String));
-  const existingReplayIds=new Set((await storeKeys(REPLAY_STORE)).map(String));
-  for(const frame of payload.frames){
-    if(!frame?.id||!frame.sourceVideoId)
-      throw new Error('バックアップに不正なフレームがあります');
-    if(!newSourceIds.has(String(frame.sourceVideoId)))continue;
-    const id=String(frame.id);
-    if(existingFrameIds.has(id)||incomingFrameIds.has(id))
-      throw new Error('バックアップのフレームIDが既存データと重複しています');
-    incomingFrameIds.add(id);
+  for(const fr of payload.frames){
+    const id=normalizeRestoreId(fr?.id),sourceVideoId=normalizeRestoreId(fr?.sourceVideoId);
+    if(!sourceIds.has(sourceVideoId))continue;
+    const clean={...fr,id,sourceVideoId};delete clean.replayFrames;
+    frames.push(clean);frameIds.add(id);
   }
-  const seenReplayIds=new Set();
-  for(const replay of backupReplays){
-    if(!replay?.id)throw new Error('バックアップに不正なリプレイがあります');
-    const id=String(replay.id);
-    if(!incomingFrameIds.has(id))continue;
-    if(existingReplayIds.has(id)||seenReplayIds.has(id))
-      throw new Error('バックアップのリプレイIDが既存データと重複しています');
-    seenReplayIds.add(id);
+  for(const replay of Array.isArray(payload.replays)?payload.replays:[]){
+    const id=normalizeRestoreId(replay?.id);
+    if(!frameIds.has(id))continue;
+    replays.push({...replay,id});replayIds.add(id);
   }
-  for(const frame of payload.frames)if(newSourceIds.has(String(frame.sourceVideoId)))await validateBackupMediaFrame(frame);
-  for(const replay of backupReplays)if(incomingFrameIds.has(String(replay.id)))await validateBackupReplay(replay);
-  let count=cur.count,bytes=cur.bytes,added=0;
-  const restoreLimit=await effectiveByteLimit(cur.bytes);
-  const db=await openDB();
-  const replayById=new Map(backupReplays.map(x=>[x.id,x]));
-  await new Promise((res,rej)=>{
-    const tx=db.transaction([SOURCE_STORE,FRAME_STORE,REPLAY_STORE],'readwrite');
-    const ss=tx.objectStore(SOURCE_STORE),fs=tx.objectStore(FRAME_STORE),rs=tx.objectStore(REPLAY_STORE);
-    for(const src of payload.sources){
-      if(existingFp.has(src.fingerprint))continue;
-      const candidates=payload.frames.filter(x=>x.sourceVideoId===src.id);
-      const accepted=[];
-      for(const fr of candidates){
-        const legacyFrames=Array.isArray(fr.replayFrames)?fr.replayFrames:null;
-        const replayRecord=replayById.get(fr.id)||(
-          legacyFrames?{id:fr.id,frames:legacyFrames,mode:fr.replayMode||'forward',span:Number(fr.replaySpan)||REPLAY_SECONDS,
-            width:fr.replayWidth||0,height:fr.replayHeight||0,frameCount:legacyFrames.length,
-            quality:fr.replayQuality||REPLAY_QUALITY,edge:fr.replayEdge||REPLAY_EDGE,
-            size:fr.replaySize||legacyFrames.reduce((n,x)=>n+approxDataUrlBytes(x),0),createdAt:fr.createdAt||Date.now()}:null
-        );
-        const imageBytes=fr.imageSize||approxDataUrlBytes(fr.imageData);
-        const replayBytes=replayRecord?.size||fr.replaySize||0;
-        const b=imageBytes+replayBytes;
-        if(count>=MAX_FRAMES||bytes+b>restoreLimit){
-          tx.abort();
-          rej(new Error('保存容量またはフレーム数の上限により、バックアップをすべて復元できません'));
-          return;
-        }
-        const clean={...fr,imageSize:imageBytes,replaySize:replayBytes};
-        delete clean.replayFrames;
-        accepted.push({frame:clean,replay:replayRecord});count++;bytes+=b;added++;
-      }
-      if(accepted.length){
-        const storageBytes=accepted.reduce((n,x)=>n+(Number(x.frame.imageSize)||0)+(Number(x.frame.replaySize)||0),0)+(Number(src.thumbnailSize)||0);
-        const hasPending=accepted.some(x=>x.frame.imagePending||!(Number(x.frame.replayFrameCount)>=2&&Number(x.frame.replaySize)>0));
-        ss.put({...src,candidateCount:accepted.length,storageBytes,opfsName:null,opfsReady:false,opfsWriting:false,resumeNeedsFile:hasPending});
-        accepted.forEach(x=>{fs.put(x.frame);if(x.replay)rs.put(x.replay);});
-      }
-    }
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
-  });
-  // Restoring an already-present backup is a no-op and must not reset the
-  // user's current shuffle bag or selection.
-  if(!added){
-    await renderDeck();
-    if(deckNotice){deckNotice.textContent='0個の一瞬をバックアップから復元しました。';deckNotice.className='note deckNotice ok';}
-    return;
+  for(const fr of payload.frames){
+    const id=normalizeRestoreId(fr?.id),sourceId=normalizeRestoreId(fr?.sourceVideoId);
+    if(!sourceIds.has(sourceId)||!frameIds.has(id)||replayIds.has(id)||!Array.isArray(fr.replayFrames))continue;
+    const images=fr.replayFrames;
+    replays.push({id,frames:images,mode:fr.replayMode||'forward',span:Number(fr.replaySpan)||REPLAY_SECONDS,
+      width:fr.replayWidth||0,height:fr.replayHeight||0,frameCount:images.length,quality:fr.replayQuality||REPLAY_QUALITY,
+      edge:fr.replayEdge||REPLAY_EDGE,size:images.reduce((n,x)=>n+approxDataUrlBytes(x),0),createdAt:fr.createdAt||Date.now()});
+    replayIds.add(id);
   }
-  const after=await getAll(FRAME_STORE);
-  const afterIds=new Set(after.map(x=>x.id));
-  if(cur.count===0&&payload.drawState){
-    await metaPut('drawState',{
-      universeIds:(payload.drawState.universeIds||[]).filter(id=>afterIds.has(id)),
-      remainingIds:(payload.drawState.remainingIds||[]).filter(id=>afterIds.has(id)),
-      cycle:Number(payload.drawState.cycle)||1
-    });
-  }else{
-    await metaPut('drawState',{universeIds:[],remainingIds:[],cycle:1});
-  }
-  if(cur.count===0&&Array.isArray(payload.selectedSourceIds)){
-    selectedSourceIds.clear();
-    const afterSourceIds=new Set((await getAll(SOURCE_STORE)).map(s=>s.id));
-    payload.selectedSourceIds.filter(id=>afterSourceIds.has(id)).forEach(id=>selectedSourceIds.add(id));
-    selectionLoaded=true;
-    await saveSelectedSources();
-  }
-  await requestPersistence();
-  await renderDeck();
-  deckNotice.textContent=added+'個の一瞬をバックアップから復元しました。';
-  deckNotice.className='note deckNotice ok';
+  const header=normalizeRestoreHeader({format:'memory-moments-roulette-deck-stream',version:4,drawState:payload.drawState,selectedSourceIds:payload.selectedSourceIds,
+    counts:{sources:sources.length,frames:frames.length,replays:replays.length}});
+  // Replayable record supplier: reference the already parsed data rather than
+  // serializing another complete copy of the legacy backup into a Blob.
+  const readRecords=async onRecord=>{
+    await onRecord(header);
+    for(const [type,values] of [['source',sources],['frame',frames],['replay',replays]])for(const data of values)await onRecord({type,data});
+    await onRecord({type:'end'});
+  };
+  return restoreDeckStreamLocked(readRecords,cleanupPrior,cur);
 }
 async function readNdjson(file,onRecord){
   const reader=file.stream().getReader();
   const decoder=new TextDecoder();
   let buf='';
+  try{
   while(true){
     const {value,done}=await reader.read();
     if(done)break;
@@ -1828,27 +2283,30 @@ async function readNdjson(file,onRecord){
   buf+=decoder.decode();
   const last=buf.trim();
   if(last)await onRecord(JSON.parse(last));
+  }catch(error){try{await reader.cancel(error);}catch(e){}throw error;}
+  finally{reader.releaseLock();}
 }
 // Validate an entire stream backup before writing any IndexedDB records.
 // A truncated, duplicated, out-of-order, or missing-end export must not
 // partially replace the user's existing photos or replay frames.
-async function validateStreamBackup(file){
+async function validateStreamBackup(readRecords){
   let header=null,ended=false,phase=0;
   const counts={sources:0,frames:0,replays:0};
-  const sources=new Map(),frames=new Map(),replays=new Set();
-  await readNdjson(file,async record=>{
+  const sources=new Map(),frames=new Map(),replays=new Map(),fingerprints=new Set();
+  await readRecords(async record=>{
     if(!header){
-      if(record?.format!=='memory-moments-roulette-deck-stream'||Number(record.version)<4)
+      if(record?.format!=='memory-moments-roulette-deck-stream'||Number(record.version)!==4)
         throw new Error('対応するストリーム形式のバックアップではありません');
       const expected=record.counts;
       if(!expected||!['sources','frames','replays'].every(key=>
         Number.isSafeInteger(expected[key])&&expected[key]>=0))
         throw new Error('バックアップの件数情報が不正です');
-      header=record;
+      header=normalizeRestoreHeader(record);
       return;
     }
     if(ended)throw new Error('バックアップの終端後に余分なデータがあります');
     if(record?.type==='end'){ended=true;return;}
+    normalizeRestoreRecord(record);
     const type=record?.type,data=record?.data;
     if(!data||typeof data!=='object'||Array.isArray(data))
       throw new Error('バックアップ内に不正なレコードがあります');
@@ -1856,6 +2314,14 @@ async function validateStreamBackup(file){
       if(phase>0)throw new Error('バックアップのレコード順序が不正です');
       if(!data.id||sources.has(String(data.id)))
         throw new Error('バックアップに重複・不正な動画IDがあります');
+      if(data.fingerprint!=null&&data.fingerprint!==''){
+        if(typeof data.fingerprint!=='string'||fingerprints.has(data.fingerprint))throw new Error('バックアップに重複・不正な動画指紋があります');
+        fingerprints.add(data.fingerprint);
+      }
+      if(data.thumbnailData){
+        if(typeof data.thumbnailData!=='string'||!/^data:image\/(?:jpeg|png|webp);base64,/i.test(data.thumbnailData))throw new Error('バックアップに不正なサムネイルがあります');
+        await validateBackupImage(data.thumbnailData);
+      }
       sources.set(String(data.id),data.fingerprint);
       counts.sources++;
     }else if(type==='frame'){
@@ -1869,7 +2335,8 @@ async function validateStreamBackup(file){
       phase=2;
       if(!data.id||!frames.has(String(data.id))||replays.has(String(data.id)))
         throw new Error('バックアップに重複・不正なリプレイがあります');
-      replays.add(String(data.id));
+      await validateBackupReplay(data);
+      replays.set(String(data.id),{size:restoreMediaBytes(data.size,replayActualBytes(data)),frameCount:data.frames.length});
       counts.replays++;
     }else{
       throw new Error('バックアップに不明なレコードがあります');
@@ -1880,10 +2347,10 @@ async function validateStreamBackup(file){
   });
   if(!header||!ended||!Object.keys(counts).every(key=>counts[key]===header.counts[key]))
     throw new Error('バックアップが途中で切れているか、件数が一致しません');
-  // Verify image bytes only after structural validation, and before staging.
-  await readNdjson(file,async record=>{
+  // Verify frame image bytes after structural validation, before staging.
+  await readRecords(async record=>{
     if(record?.type==='frame')await validateBackupMediaFrame(record.data);
-    if(record?.type==='replay')await validateBackupReplay(record.data);
+    // Replay images were validated when their size was measured above.
   });
   return {sources,frames,replays};
 }
@@ -1899,23 +2366,28 @@ async function cleanRestoreStages(prefix=RESTORE_STAGE_PREFIX){
     tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('cleanup aborted'));
   });
 }
-async function restoreDeckStream(file){
-  // Only clean other sessions' staged records under an exclusive lock.
-  // Browsers without Web Locks can still restore, but do not clean old stages.
-  if(!navigator.locks?.request)return restoreDeckStreamLocked(file,false);
-  return navigator.locks.request(RESTORE_LOCK,()=>restoreDeckStreamLocked(file,true));
+// Rough structured-clone storage estimate without building a full serialized
+// string or UTF-8 buffer. Browser quota enforcement remains authoritative.
+function estimateStageBytes(value){
+  if(value==null)return 8;
+  if(typeof value==='string')return 16+(value.startsWith('data:image/')?value.length:3*value.length);
+  if(typeof value!=='object')return 16;
+  let bytes=32;
+  if(Array.isArray(value)){for(const item of value)bytes+=8+estimateStageBytes(item);}
+  else for(const key of Object.keys(value))bytes+=16+3*key.length+estimateStageBytes(value[key]);
+  return bytes;
 }
-async function restoreDeckStreamLocked(file,cleanupPrior){
+async function restoreDeckStreamLocked(readRecords,cleanupPrior,legacySnapshot=null){
   if(cleanupPrior)await cleanRestoreStages();
-  const verified=await validateStreamBackup(file);
-  const cur=await stats();
+  const verified=await validateStreamBackup(readRecords);
+  const cur=legacySnapshot||await stats();
   const existingFp=new Set(cur.sources.map(x=>x.fingerprint));
   const existingSourceIds=new Set(cur.sources.map(x=>String(x.id)));
   const existingFrameIds=new Set((await storeKeys(FRAME_STORE)).map(String));
   const existingReplayIds=new Set((await storeKeys(REPLAY_STORE)).map(String));
   const newSources=new Set();
   for(const [id,fingerprint] of verified.sources){
-    if(existingFp.has(fingerprint))continue;
+    if(fingerprint&&existingFp.has(fingerprint))continue;
     if(existingSourceIds.has(id))throw new Error('バックアップの動画IDが既存データと重複しています');
     newSources.add(id);
   }
@@ -1925,49 +2397,62 @@ async function restoreDeckStreamLocked(file,cleanupPrior){
     if(existingFrameIds.has(id))throw new Error('バックアップのフレームIDが既存データと重複しています');
     newFrames.add(id);
   }
-  for(const id of verified.replays)if(newFrames.has(id)&&existingReplayIds.has(id))
+  for(const id of verified.replays.keys())if(newFrames.has(id)&&existingReplayIds.has(id))
     throw new Error('バックアップのリプレイIDが既存データと重複しています');
   const previousDrawState=await storeValue(META_STORE,'drawState');
   const previousSelectedState=await storeValue(META_STORE,'selectedSourceIds');
   const restoreLimit=await effectiveByteLimit(cur.bytes);
-  const acceptedSources=new Map(),sourceStats=new Map(),acceptedFrameIds=new Set(),restoredReplayIds=new Set();
-  const framesNeedingReplay=new Map();
+  const acceptedSources=new Map(),sourceStats=new Map(),acceptedFrameIds=new Set();
+  // Estimate staging from actual accepted serialized records. IDB still enforces
+  // its real quota, including implementation-specific overhead at commit.
+  let stageBytes=0,stageLimit=Infinity;
+  if(navigator.storage?.estimate){
+    const estimate=await navigator.storage.estimate().catch(()=>null);
+    if(estimate?.quota>0)stageLimit=Math.max(0,estimate.quota-(estimate.usage||0));
+  }
   const prefix=RESTORE_STAGE_PREFIX+(crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(36).slice(2))+':';
   let header=null,count=cur.count,bytes=cur.bytes,added=0,readCount=0,seq=0,committed=false;
   const stage=async(store,value)=>{
+    const entry={key:prefix+(seq++).toString().padStart(8,'0'),store,value};
+    stageBytes+=estimateStageBytes(entry);
+    if(stageBytes>stageLimit)throw new Error('保存容量の上限により、バックアップをすべて復元できません');
     const db=await openDB();
     await new Promise((resolve,reject)=>{
       const tx=db.transaction(META_STORE,'readwrite',{durability:'strict'});
-      tx.objectStore(META_STORE).add({key:prefix+(seq++).toString().padStart(8,'0'),store,value});
+      tx.objectStore(META_STORE).add(entry);
       tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||new Error('一時保存できませんでした'));
     });
   };
   try{
-    await readNdjson(file,async record=>{
-      if(!header){header=record;return;}
+    await readRecords(async record=>{
+      if(!header){header=normalizeRestoreHeader(record);return;}
+      normalizeRestoreRecord(record);
       if(record.type==='source'){
-        const src=record.data;if(!src?.id||existingFp.has(src.fingerprint))return;
-        acceptedSources.set(src.id,src);sourceStats.set(src.id,{count:0,bytes:Number(src.thumbnailSize)||0,hasPending:false});
+        const src=record.data;if(!src?.id||src.fingerprint&&existingFp.has(src.fingerprint))return;
+        const thumbnailSize=restoreMediaBytes(src.thumbnailSize,approxDataUrlBytes(src.thumbnailData));
+        acceptedSources.set(src.id,{...src,thumbnailSize,analysisPending:false,analysisRetryCount:0});sourceStats.set(src.id,{count:0,bytes:thumbnailSize,hasPending:false});
       }else if(record.type==='frame'){
         const fr=record.data;if(!fr?.id||!acceptedSources.has(fr.sourceVideoId))return;
-        const imageBytes=fr.imageSize||approxDataUrlBytes(fr.imageData),replayBytes=Number(fr.replaySize)||0,b=imageBytes+replayBytes;
+        const replay=verified.replays.get(fr.id);
+        const imageBytes=restoreMediaBytes(fr.imageSize,approxDataUrlBytes(fr.imageData)),replayBytes=replay?.size||0;
+        const st=sourceStats.get(fr.sourceVideoId),b=imageBytes+replayBytes+(st.count?0:st.bytes);
         if(count>=MAX_FRAMES||bytes+b>restoreLimit)throw new Error('保存容量またはフレーム数の上限により、バックアップをすべて復元できません');
-        const clean={...fr,imageSize:imageBytes,replaySize:replayBytes};delete clean.replayFrames;
+        const clean={...fr,imageSize:imageBytes,replaySize:replayBytes,replayFrameCount:replay?.frameCount||0};delete clean.replayFrames;
         await stage(FRAME_STORE,clean);acceptedFrameIds.add(fr.id);
-        const st=sourceStats.get(fr.sourceVideoId);st.count++;st.bytes+=b;
-        st.hasPending=st.hasPending||!!fr.imagePending||!(Number(fr.replayFrameCount)>=2&&replayBytes>0);
-        if(Number(fr.replayFrameCount)>=2&&replayBytes>0)framesNeedingReplay.set(fr.id,fr.sourceVideoId);
+        st.count++;st.bytes+=imageBytes+replayBytes;
+        st.hasPending=st.hasPending||!!fr.imagePending||!(Number(clean.replayFrameCount)>=2&&replayBytes>0);
+
         count++;bytes+=b;added++;
       }else if(record.type==='replay'){
-        const replay=record.data;if(replay?.id&&acceptedFrameIds.has(replay.id)){await stage(REPLAY_STORE,replay);restoredReplayIds.add(replay.id);}
+        const replay=record.data;if(replay?.id&&acceptedFrameIds.has(replay.id)){const info=verified.replays.get(replay.id);await stage(REPLAY_STORE,{...replay,size:info.size,frameCount:info.frameCount});}
       }
       readCount++;if(deckNotice&&readCount%20===0){deckNotice.textContent='バックアップを復元しています… '+added+'個の一瞬を準備';deckNotice.className='note deckNotice';}
     });
     const acceptedSourceIds=new Set();
     for(const [sourceId,src] of acceptedSources){
       const st=sourceStats.get(sourceId);if(!st?.count)continue;
-      const missingReplay=[...framesNeedingReplay].some(([id,sid])=>sid===sourceId&&!restoredReplayIds.has(id));
-      await stage(SOURCE_STORE,{...src,candidateCount:st.count,storageBytes:st.bytes,opfsName:null,opfsReady:false,opfsWriting:false,resumeNeedsFile:st.hasPending||missingReplay});
+      const sourceIncarnation=prefix.slice(RESTORE_STAGE_PREFIX.length,-1);
+      await stage(SOURCE_STORE,{...src,sourceIncarnation,candidateCount:st.count,storageBytes:st.bytes,opfsName:null,opfsReady:false,opfsWriting:false,resumeNeedsFile:st.hasPending});
       acceptedSourceIds.add(sourceId);
     }
     const afterIds=new Set([...existingFrameIds,...[...acceptedFrameIds].map(String)]);
@@ -1987,7 +2472,7 @@ async function restoreDeckStreamLocked(file,cleanupPrior){
         tx.objectStore(REPLAY_STORE).getAllKeys(),meta.get('drawState'),meta.get('selectedSourceIds')];
       let pending=snapshots.length,reason=null;
       const keys=x=>x.map(String).sort().join('\u0000');
-      const sources=x=>x.map(v=>[String(v.id),String(v.fingerprint)]).sort((a,b)=>a[0].localeCompare(b[0]));
+      const sources=x=>x.map(v=>[String(v.id),String(v.fingerprint),Number(v.candidateCount)||0,Number(v.storageBytes)||0]).sort((a,b)=>a[0].localeCompare(b[0]));
       const check=()=>{
         if(--pending)return;
         const changed=JSON.stringify(sources(snapshots[0].result))!==JSON.stringify(sources(cur.sources))||
@@ -1997,7 +2482,7 @@ async function restoreDeckStreamLocked(file,cleanupPrior){
         if(changed){reason=new Error('復元中にデータが変更されました。もう一度お試しください');tx.abort();return;}
         const req=meta.openCursor(IDBKeyRange.bound(prefix,prefix+'\uffff'));
         req.onsuccess=()=>{const c=req.result;if(!c){
-          if(added)meta.put({key:'drawState',value:drawState,updatedAt:Date.now()});
+          if(added&&cur.count===0)meta.put({key:'drawState',value:drawState,updatedAt:Date.now()});
           if(added&&selection)meta.put({key:'selectedSourceIds',value:selection,updatedAt:Date.now()});
           return;
         }
@@ -2018,36 +2503,57 @@ async function restoreDeckStreamLocked(file,cleanupPrior){
   }
 }
 async function restoreDeck(file){
-  const prefix=await file.slice(0,8192).text();
-  const firstLine=(prefix.split(/\r?\n/,1)[0]||'').trim();
-  // A large shuffle bag can make the stream header longer than this prefix.
-  // Identify its format before parsing; readNdjson validates the complete header.
-  if(/"format"\s*:\s*"memory-moments-roulette-deck-stream"/.test(firstLine))return restoreDeckStream(file);
-  try{
-    const first=JSON.parse(firstLine);
-    if(first?.format==='memory-moments-roulette-deck-stream')return restoreDeckStream(file);
-  }catch(e){}
-  return restoreDeckLegacy(file);
-}
-deckClearBtn?.addEventListener('click',async()=>{
-  if(!confirm('思い出おみくじデッキをすべて削除しますか？ お気に入りや保存済みルーレット履歴は削除しません。'))return;
-  const db=await openDB();
-  await new Promise((res,rej)=>{
-    const tx=db.transaction([SOURCE_STORE,FRAME_STORE,META_STORE,REPLAY_STORE],'readwrite');
-    tx.objectStore(SOURCE_STORE).clear();
-    tx.objectStore(FRAME_STORE).clear();
-    tx.objectStore(REPLAY_STORE).clear();
-    tx.objectStore(META_STORE).delete('drawState');
-    tx.oncomplete=()=>res();tx.onerror=()=>rej(tx.error);
+  return withDeckTransfer(async cleanupPrior=>{
+    const readRecords=onRecord=>readNdjson(file,onRecord);
+    const streamFormat=/"format"\s*:\s*"memory-moments-roulette-deck-stream"/;
+    const legacyFormat=/"format"\s*:\s*"memory-moments-roulette-deck"/;
+    const prefix=await file.slice(0,8192).text();
+    const firstLine=(prefix.split(/\r?\n/,1)[0]||'').trim();
+    if(streamFormat.test(firstLine))return restoreDeckStreamLocked(readRecords,cleanupPrior);
+    if(legacyFormat.test(firstLine))return restoreDeckLegacy(file,cleanupPrior);
+    // Bound header probing. Legacy is commonly a single huge JSON line; never
+    // read/parse that entire line just to identify the format.
+    if(!prefix.includes('\n')&&file.size>8192){
+      const extended=await file.slice(0,Math.min(file.size,1024*1024)).text();
+      const line=extended.split(/\r?\n/,1)[0]||'';
+      if(streamFormat.test(line))return restoreDeckStreamLocked(readRecords,cleanupPrior);
+    }
+    return restoreDeckLegacy(file,cleanupPrior);
   });
-  selectedSourceIds.clear();
-  selectionLoaded=true;
-  await saveSelectedSources();
-  await clearOpfsSourceFiles();
-  deckNotice.textContent='思い出デッキを削除しました。';
-  deckNotice.className='note deckNotice';
-  await renderDeck();
-});
+}
+async function clearDeck(){
+  if(deckClearInProgress)return;
+  if(deckTransferBusy){alert('バックアップまたは復元が実行中です');return;}
+  if(!confirm('思い出おみくじデッキをすべて削除しますか？ お気に入りや保存済みルーレット履歴は削除しません。'))return;
+  deckClearInProgress=true;
+  if(deckClearBtn)deckClearBtn.disabled=true;
+  cancelAnalysisRetry();
+  deckJobEpoch++;
+  const pendingJobs=[...queuedSourceJobs.values(),...opfsWriteJobs.values()];
+  for(const id of new Set([...pendingJobs.map(job=>job.sourceId),...analysisResumeSourceIds,...liveReplaySourceFiles.keys(),...thumbnailJobs.keys()]))invalidateSourceJobs(id);
+  liveReplaySourceFiles.clear();
+  try{
+    const sources=await withDeckMutation(async()=>{
+      const db=await openDB();
+      return new Promise((res,rej)=>{
+        const tx=db.transaction([SOURCE_STORE,FRAME_STORE,META_STORE,REPLAY_STORE],'readwrite',{durability:'strict'});
+        const ss=tx.objectStore(SOURCE_STORE),records=ss.getAll();
+        records.onsuccess=()=>{records.result.forEach(source=>invalidateSourceJobs(source.id));ss.clear();
+          tx.objectStore(FRAME_STORE).clear();tx.objectStore(REPLAY_STORE).clear();
+          tx.objectStore(META_STORE).delete('drawState');tx.objectStore(META_STORE).delete('selectedSourceIds');};
+        tx.oncomplete=()=>res(records.result);tx.onerror=()=>rej(tx.error);tx.onabort=()=>rej(tx.error||new Error('IndexedDB transaction aborted'));
+      });
+    });
+    selectedSourceIds.clear();selectionLoaded=true;
+    // Do not hold the deck lock while waiting for an ongoing OPFS copy.
+    await clearOpfsSourceFiles(sources);
+    deckNotice.textContent='思い出デッキを削除しました。';
+    deckNotice.className='note deckNotice';
+    await renderDeck();
+  }catch(err){alert('思い出デッキを削除できませんでした: '+(err?.message||err));}
+  finally{deckClearInProgress=false;if(deckClearBtn)deckClearBtn.disabled=false;}
+}
+deckClearBtn?.addEventListener('click',clearDeck);
 deckBackupBtn?.addEventListener('click',backupDeck);
 deckRestoreBtn?.addEventListener('click',()=>deckRestoreInput?.click());
 deckRestoreInput?.addEventListener('change',async()=>{
@@ -2060,8 +2566,9 @@ deckSearch?.addEventListener('input',()=>renderSourceLibraries());
 deckSearch?.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();renderSourceLibraries();}});
 deckSort?.addEventListener('change',()=>renderSourceLibraries());
 deckSelectAllBtn?.addEventListener('click',async()=>{
-  selectedSourceIds.clear();
-  lastDeckSources.forEach(s=>selectedSourceIds.add(s.id));
+  const visible=filteredSortedSources(lastDeckSources);
+  if(!visible.length)return;
+  visible.forEach(s=>selectedSourceIds.add(s.id));
   await saveSelectedSources();
   updateSelectionStatus(lastDeckSources);
   renderSourceLibraries();
@@ -2090,8 +2597,7 @@ requestPersistence().catch(()=>{});
 // GIF list includes current saved deck videos and older standalone roulette records.
 // Earlier versions stored frames only in the 'creations' table, not 'deckSources'.
 let gifLegacyRefs=new Map();
-function gifCatalogDate(time){
-  const date=new Date(Number(time)||Date.now());
+function gifCatalogDate(date){
   return {
     dateMs:date.getTime(),
     monthKey:date.getFullYear()+'-'+String(date.getMonth()+1).padStart(2,'0'),
@@ -2110,11 +2616,11 @@ window.__memoryGifListSources=async()=>{
     typeof dbAll==='function'?dbAll():Promise.resolve([])
   ]);
   window.__memoryGifUnavailableShortHistoryCount=0;
-  const entries=saved.sources.map(src=>({
+  const entries=saved.sources.filter(src=>Number(src.candidateCount)>0).map(src=>({
     id:String(src.id),label:sourceDisplayName(src),searchText:sourceSearchText(src),
     count:Number(src.candidateCount)||0,
     thumbnail:src.thumbnailData||'',origin:'deck',
-    ...gifCatalogDate(src.addedAt||src.lastModified)
+    ...gifCatalogDate(sourceMomentDate(src))
   }));
   const savedIds=new Set(saved.sources.map(x=>String(x.id)));
   const seenOldSources=new Set();
@@ -2140,7 +2646,7 @@ window.__memoryGifListSources=async()=>{
       const id='legacy-gif:'+String(creation.id)+':'+key;
       refs.set(id,{creationId:creation.id,groupKey:key});
       const first=frames[Math.floor((frames.length-1)/2)].image;
-      const dt=gifCatalogDate(creation.createdAt||creation.updatedAt);
+      const dt=gifCatalogDate(sourceMomentDate({lastModified:creation.createdAt,addedAt:creation.updatedAt}));
       const label=creation.deckMode
         ? String(creation.deckSourceNames?.[frames[0].index]||creation.title||dt.dateLabel)
         : String(creation.title||dt.dateLabel);
@@ -2181,8 +2687,11 @@ window.__memoryDeckStartSelection=async()=>{
   renderSourceLibraries();
   updateSelectionStatus(lastDeckSources);
 };
-if(navigator.locks?.request)navigator.locks.request(RESTORE_LOCK,{ifAvailable:true},lock=>lock?cleanRestoreStages():undefined).catch(err=>console.warn('restore staging recovery failed',err));
-cleanupStaleBackupExports().catch(()=>{});
+if(navigator.locks?.request)navigator.locks.request(RESTORE_LOCK,{ifAvailable:true},async lock=>{
+  if(!lock)return;
+  try{await cleanRestoreStages();}finally{await cleanupStaleBackupExports();}
+}).catch(err=>console.warn('restore staging recovery failed',err));
+else cleanupStaleBackupExports().catch(err=>console.warn('backup export recovery failed',err));
 renderDeck().catch(err=>{console.error(err);deckStatus.textContent='デッキ情報を読み込めませんでした。';});
 resumeInterruptedAnalyses().catch(err=>console.warn('analysis resume failed',err));
 resumePendingBackgroundWork().catch(err=>console.warn('background resume failed',err));

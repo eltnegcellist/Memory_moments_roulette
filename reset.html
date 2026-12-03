@@ -10,29 +10,37 @@ body{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-seri
 main{width:min(88vw,420px);padding:28px;border:1px solid #eadfd8;border-radius:22px;background:#fff;box-shadow:0 12px 32px #0001;text-align:center}
 h1{font-size:20px;margin:0 0 12px}
 p{font-size:14px;line-height:1.7;margin:0}
+button,a{margin-top:14px}
 </style>
 </head>
 <body data-i18n-title="思い出ルーレットおみくじ - 完全初期化">
 <main>
 <h1>この端末のアプリデータを完全初期化しています</h1>
 <p id="status">履歴・保存データ・設定・キャッシュを削除しています…</p>
+<button id="retry" type="button" hidden>再試行</button>
+<a id="openApp" href="./" hidden>思い出ルーレットを開く</a>
 </main>
-<script src="./i18n.js?v=english-ui-audit-20261120"></script>
+<script src="./i18n.js?v=audit-experiment-20261202"></script>
 <script>
-(async()=>{
+(()=>{
   const status=document.getElementById('status');
+  const retry=document.getElementById('retry');
+  const openApp=document.getElementById('openApp');
+  const tokenKey='baby-roulette-reset-authorized';
   let authorized=false;
-  try{
-    authorized=sessionStorage.getItem('baby-roulette-reset-authorized')==='1';
-    sessionStorage.removeItem('baby-roulette-reset-authorized');
-  }catch(e){}
+  try{authorized=sessionStorage.getItem(tokenKey)==='1';}catch(e){}
   const fromLab=new URLSearchParams(location.search).get('from')==='lab';
   if(!authorized||!fromLab){
     location.replace('./');
     return;
   }
-  window.MemoryI18n.refresh();
-  const path=new URL('./',location.href).pathname;
+  const i18n=window.MemoryI18n;
+  i18n?.refresh?.();
+  const setStatus=value=>{
+    if(typeof i18n?.setText==='function')i18n.setText(status,value);
+    else status.textContent=value;
+  };
+  const appUrl=new URL('./',location.href);
   const dbNames=['babyExpressionRouletteDB','babyExpressionRouletteLabDB'];
   const localKeys=[
     'baby-roulette-hidden-settings-v29',
@@ -44,53 +52,110 @@ p{font-size:14px;line-height:1.7;margin:0}
     'memory-deck-home-hint-v1'
   ];
 
-  const deleteDb=name=>new Promise(resolve=>{
-    try{
-      const r=indexedDB.deleteDatabase(name);
-      r.onsuccess=()=>resolve(true);
-      r.onerror=()=>resolve(false);
-      r.onblocked=()=>setTimeout(()=>resolve(false),1200);
-    }catch(e){resolve(false);}
-  });
-
-  try{
-    if('serviceWorker' in navigator){
-      const regs=await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.filter(r=>{
-        try{return new URL(r.scope).pathname.startsWith(path);}catch(e){return false;}
-      }).map(r=>r.unregister()));
+  const deletionRequests=new Map();
+  function deleteDb(name){
+    let deletion=deletionRequests.get(name);
+    if(!deletion){
+      const request=indexedDB.deleteDatabase(name);
+      deletion={onBlocked:null,done:new Promise(resolve=>{
+        request.onsuccess=()=>{deletionRequests.delete(name);resolve(true);};
+        request.onerror=()=>{deletionRequests.delete(name);resolve(false);};
+      })};
+      request.onblocked=()=>deletion.onBlocked?.();
+      deletionRequests.set(name,deletion);
     }
-
-    if('caches' in window){
-      const keys=await caches.keys();
-      await Promise.all(keys.filter(k=>k.startsWith('baby-roulette-pages-')).map(k=>caches.delete(k)));
-    }
-
-    try{localKeys.forEach(k=>localStorage.removeItem(k));}catch(e){}
-    try{sessionStorage.clear();}catch(e){}
-
-    try{
-      if(navigator.storage?.getDirectory){
-        const root=await navigator.storage.getDirectory();
-        for await(const [name] of root.entries()){
-          if(name.startsWith('memory-moments-source-')||name.startsWith('memory-moments-backup-export-')){
-            try{await root.removeEntry(name);}catch(e){}
-          }
-        }
-      }
-    }catch(e){}
-
-    const deleted=await Promise.all(dbNames.map(deleteDb));
-    if(deleted.every(Boolean)){
-      window.MemoryI18n.setText(status,'完全初期化しました。最新版を開きます。');
-    }else{
-      window.MemoryI18n.setText(status,'ほぼ初期化しました。別タブでアプリを開いている場合は閉じて、もう一度このページを開いてください。');
-    }
-  }catch(e){
-    window.MemoryI18n.setText(status,'初期化処理を続行しました。最新版を開きます。');
+    // IndexedDB deletion cannot be cancelled after onblocked. Retry waits on
+    // the original request instead of queuing another deletion.
+    return new Promise(resolve=>{
+      const finish=success=>{
+        clearTimeout(timeout);
+        if(deletion.onBlocked===onBlocked)deletion.onBlocked=null;
+        resolve(success);
+      };
+      const onBlocked=()=>finish(false);
+      const timeout=setTimeout(onBlocked,3500);
+      deletion.onBlocked=onBlocked;
+      deletion.done.then(finish);
+    });
   }
 
-  setTimeout(()=>location.replace('./?fresh='+Date.now()),800);
+  async function clearOwnedFiles(){
+    if(typeof navigator.storage?.getDirectory!=='function')return;
+    let root;
+    try{root=await navigator.storage.getDirectory();}
+    catch(error){
+      if(error?.name==='SecurityError'||error?.name==='NotSupportedError')return;
+      throw error;
+    }
+    for await(const name of root.keys()){
+      if(name.startsWith('memory-moments-source-')||name.startsWith('memory-moments-backup-export-')){
+        try{await root.removeEntry(name);}catch(error){if(error?.name!=='NotFoundError')throw error;}
+      }
+    }
+  }
+  async function clearAppCaches(){
+    if('serviceWorker' in navigator){
+      const regs=await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.filter(reg=>reg.scope===appUrl.href).map(reg=>reg.unregister()));
+    }
+    if('caches' in window){
+      const keys=await caches.keys();
+      await Promise.all(keys.filter(key=>key.startsWith('baby-roulette-pages-')).map(key=>caches.delete(key)));
+    }
+  }
+  function clearLocalSettings(){
+    const finalizedFavorites=Object.keys(localStorage)
+      .filter(key=>key.startsWith('memory-roulette-finalized-favorite-delete-v1:'));
+    [...localKeys,...finalizedFavorites].forEach(key=>localStorage.removeItem(key));
+  }
+  async function clearAppStorage(){
+    const results=await Promise.allSettled([
+      clearOwnedFiles(),clearAppCaches(),Promise.resolve().then(clearLocalSettings)
+    ]);
+    const failure=results.find(result=>result.status==='rejected');
+    if(failure)throw failure.reason;
+    sessionStorage.removeItem(tokenKey);
+  }
+
+  async function appReachable(){
+    if(!navigator.onLine)return false;
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),1800);
+    try{
+      const response=await fetch(appUrl,{method:'HEAD',cache:'no-store',signal:controller.signal});
+      return response.ok&&!response.redirected;
+    }catch(e){return false;}
+    finally{clearTimeout(timeout);}
+  }
+
+  let running=false;
+  async function runReset(){
+    if(running)return;
+    running=true;retry.hidden=true;
+    setStatus('履歴・保存データ・設定・キャッシュを削除しています…');
+    try{
+      const deleted=await Promise.all(dbNames.map(deleteDb));
+      if(!deleted.every(Boolean)){
+        setStatus('別タブでアプリを開いている場合は閉じて、再試行してください。');
+        retry.hidden=false;
+        return;
+      }
+      await clearAppStorage();
+      openApp.href='./?fresh='+Date.now();
+      openApp.hidden=false;
+      if(await appReachable()){
+        setStatus('完全初期化しました。最新版を開きます。');
+        setTimeout(()=>location.replace(openApp.href),800);
+      }else{
+        setStatus('完全初期化しました。再接続してからアプリを開いてください。');
+      }
+    }catch(e){
+      setStatus('完全初期化を完了できませんでした。再試行してください。');
+      retry.hidden=false;
+    }finally{running=false;}
+  }
+  retry.addEventListener('click',runReset);
+  runReset();
 })();
 </script>
 </body>

@@ -108,6 +108,11 @@ function hideDownloadNotice(){
   downloadNoticeTimer=null;
   downloadNotice.classList.remove('show');
 }
+window.__memoryDismissFavoriteOverlays=()=>{
+  closeDailyPhoto();
+  hideDownloadNotice();
+  lastDownloadedPhoto=null;
+};
 function showDownloadNotice(item){
   lastDownloadedPhoto=item;
   downloadNotice.classList.add('show');
@@ -163,6 +168,7 @@ let gifLoadedSourceKey=null;
 let gifLoadedFrames=[];
 let gifLoading=false;
 let gifLoadToken=0;
+let gifImportToken=null;
 let gifPastOpen=false;
 let dockTimer=null;
 let rareTimer=null;
@@ -176,6 +182,7 @@ let specialMovieBlob=null;
 let specialMovieKey=null;
 let specialMovieGenerating=false;
 let specialMovieGenerationToken=0;
+let specialMovieAbort=null;
 
 let lastReplayPlan=null;
 
@@ -273,10 +280,24 @@ movieResultBtn.style.display='none';
 function randomOf(arr){return arr[Math.floor(Math.random()*arr.length)];}
 function pickLucky(){return {color:randomOf(LUCKY_COLORS),point:randomOf(LUCKY_POINTS)};}
 function renderLucky(lucky){
-  if(!lucky)return;
-  luckyEl.innerHTML=
-    '<div class="labLuckyRow"><span>今日のラッキーカラー</span><b><i style="background:'+lucky.color.hex+'"></i>'+lucky.color.name+'</b></div>'+
-    '<div class="labLuckyRow"><span>今日のラッキーポイント</span><b>✨ '+lucky.point+'</b></div>';
+  luckyEl.replaceChildren();
+  if(!lucky?.color||!lucky.point)return;
+  for(const [label,text,color] of [
+    ['今日のラッキーカラー',lucky.color.name,lucky.color.hex],
+    ['今日のラッキーポイント','✨ '+lucky.point,null]
+  ]){
+    const row=document.createElement('div'),title=document.createElement('span'),value=document.createElement('b');
+    row.className='labLuckyRow';
+    title.textContent=label;
+    if(color){
+      const swatch=document.createElement('i');
+      swatch.style.backgroundColor=color;
+      value.append(swatch);
+    }
+    value.append(String(text??''));
+    row.append(title,value);
+    luckyEl.append(row);
+  }
   window.MemoryI18n?.localize?.(luckyEl);
 }
 function specialFor(fortune){
@@ -413,23 +434,25 @@ function specialSequenceSpec(kind,replay=null){
       : {duration:t.final,kicker:'',title:'特大吉！',sub:'✨ SPECIAL FORTUNE ✨'}
   };
 }
-function specialMovieMimeType(withAudio=false){
+function specialMovieMimeType(withAudio=false,failedTypes=new Set()){
   if(typeof MediaRecorder==='undefined'||typeof MediaRecorder.isTypeSupported!=='function')return '';
   const types=withAudio?[
     'video/mp4;codecs=avc1.42E01F,mp4a.40.2',
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
     'video/mp4;codecs=avc1,mp4a.40.2',
     'video/webm;codecs=vp9,opus',
-    'video/webm;codecs=vp8,opus'
+    'video/webm;codecs=vp8,opus',
+    'video/mp4'
   ]:[
     'video/mp4;codecs=avc1.42E01F',
     'video/mp4;codecs=avc1.42E01E',
     'video/mp4;codecs=avc1',
+    'video/mp4',
     'video/webm;codecs=vp9',
     'video/webm;codecs=vp8',
     'video/webm'
   ];
-  return types.find(t=>MediaRecorder.isTypeSupported(t))||'';
+  return types.find(t=>!failedTypes.has(t)&&MediaRecorder.isTypeSupported(t))||'';
 }
 function specialMovieFormat(blob){
   return (blob?.type||'').startsWith('video/mp4')?'mp4':'webm';
@@ -473,6 +496,9 @@ function setSpecialMovieButtons(text,disabled=false){
 }
 function resetSpecialMovieExport(){
   specialMovieGenerationToken++;
+  window.__memoryDismissMediaSaveFallback?.();
+  specialMovieAbort?.abort();
+  specialMovieAbort=null;
   if(specialMovieUrl){
     URL.revokeObjectURL(specialMovieUrl);
     specialMovieUrl=null;
@@ -483,12 +509,11 @@ function resetSpecialMovieExport(){
   setSpecialMovieStatus('');
   setSpecialMovieButtons('🎬 ムービー保存',false);
 }
-function downloadSpecialMovie(target){
+function downloadSpecialMovie(){
   if(!specialMovieBlob)return Promise.resolve({mode:'cancelled'});
-  return window.__memoryWriteMediaSave(
+  return window.__memorySaveMediaFile(
     specialMovieBlob,
-    specialMovieFilename(currentMiracleReplay?.kind||'miracle',specialMovieBlob),
-    target
+    specialMovieFilename(currentMiracleReplay?.kind||'miracle',specialMovieBlob)
   );
 }
 function movieSourceSize(source){
@@ -680,10 +705,23 @@ function drawSpecialMovieFrame(ctx,state){
   drawMovieText(ctx,w,h,spec.final.kicker,spec.final.title,spec.final.sub,
     kind==='reversal'?'rainbow':'gold',Math.min(1,p*4.1),'final');
 }
-async function prepareSpecialMovieVideo(replay,slowDuration){
+function waitForMovieWork(work,signal){
+  if(!signal)return Promise.resolve(work);
+  return new Promise((resolve,reject)=>{
+    const abort=()=>reject(new DOMException('Export cancelled','AbortError'));
+    signal.addEventListener('abort',abort,{once:true});
+    if(signal.aborted)abort();
+    Promise.resolve(work).then(value=>{
+      signal.removeEventListener('abort',abort);resolve(value);
+    },error=>{
+      signal.removeEventListener('abort',abort);reject(error);
+    });
+  });
+}
+async function prepareSpecialMovieVideo(replay,signal){
   // Reverse clips are rendered from stored frames in playback order.
   if(replay?.replayMode==='reverse')return null;
-  const liveFile=replay?.sourceVideoId&&window.__memoryDeckReplayFile?.(replay.sourceVideoId);
+  const liveFile=replay?.sourceVideoId&&await waitForMovieWork(window.__memoryDeckReplayFile?.(replay.sourceVideoId),signal);
   if(!liveFile&&!replaySourceAvailable())return null;
   const ownUrl=liveFile?URL.createObjectURL(liveFile):null;
   const src=ownUrl||replaySourceUrl();
@@ -695,7 +733,7 @@ async function prepareSpecialMovieVideo(replay,slowDuration){
   try{
     v.src=src;
     v.load();
-    if(v.readyState<1)await waitForVideoEvent(v,'loadedmetadata',5000);
+    if(v.readyState<1)await waitForVideoEvent(v,'loadedmetadata',5000,signal);
     const duration=Number(v.duration);
     if(!Number.isFinite(duration)||duration<=0)throw new Error('invalid movie duration');
     const target=Math.max(0,Math.min(duration-.05,Number(replay.targetTime)||0));
@@ -703,13 +741,18 @@ async function prepareSpecialMovieVideo(replay,slowDuration){
     if(desiredLead<.12)throw new Error('target too close to beginning');
     const start=Math.max(0,target-desiredLead);
     const rate=MIRACLE_REPLAY_RATE;
-    v.currentTime=start;
-    try{await waitForVideoEvent(v,'seeked',2200);}catch(e){}
+    if(Math.abs(v.currentTime-start)>.025){
+      v.currentTime=start;
+      await waitForVideoEvent(v,'seeked',1800,signal);
+      if(Math.abs(v.currentTime-start)>.12)throw new Error('movie seek missed the start');
+    }
+    if(v.readyState<2)await waitForVideoEvent(v,['loadeddata','canplay'],1500,signal);
     v.playbackRate=rate;
     return {video:v,start,target,rate,cleanup:()=>{try{v.pause();}catch(e){}v.removeAttribute('src');v.load();v.remove();if(ownUrl)URL.revokeObjectURL(ownUrl);}};
   }catch(err){
     try{v.removeAttribute('src');v.load();v.remove();}catch(e){}
     if(ownUrl)URL.revokeObjectURL(ownUrl);
+    if(signal?.aborted)throw err;
     diag('movie-source-fallback',{name:err?.name||'Error',message:String(err?.message||err)});
     return null;
   }
@@ -773,133 +816,159 @@ function createSpecialMovieSoundtrack(){
   }catch(e){console.warn('movie soundtrack unavailable',e);return null;}
 }
 
-async function renderSpecialMovie(kind,replay,onProgress,soundtrack){
+async function renderSpecialMovie(kind,replay,onProgress,soundtrack,signal){
   if(!specialMovieSupported())throw new Error('このブラウザはムービー保存に対応していません');
   if(!replay?.frameSrc)throw new Error('リプレイする写真がありません');
 
-  const still=await loadImage(replay.frameSrc);
-  let storedReplay=null;
-  if(replay.replayCandidateId){
-    try{
-      storedReplay=typeof window.__memoryDeckEnsureReplay==='function'
-        ? await window.__memoryDeckEnsureReplay(replay.replayCandidateId,replay.sourceVideoId,replay.targetTime)
-        : await window.__memoryDeckLoadReplay?.(replay.replayCandidateId);
-    }catch(e){console.warn('slow replay source lookup failed',e);}
-  }
-  const timeline=specialMovieTimeline(kind,{
-    ...replay,replaySpan:Number(storedReplay?.span)||replay.replaySpan
-  });
-  const replayImages=Array.isArray(storedReplay?.frames)
-    ? (await Promise.all(storedReplay.frames.map(src=>loadImage(src).catch(()=>null)))).filter(Boolean)
-    : [];
-  const portrait=still.naturalHeight>=still.naturalWidth;
-  const w=portrait?720:1280;
-  const h=portrait?1280:720;
-  const canvas=document.createElement('canvas');
-  canvas.width=w;canvas.height=h;
-  const ctx=canvas.getContext('2d',{alpha:false});
-  if(!ctx)throw new Error('Canvasを準備できませんでした');
-
-  const stream=canvas.captureStream(30);
-  let mime=soundtrack?.track?specialMovieMimeType(true):'';
-  let hasAudio=!!mime&&!!soundtrack?.track;
-  if(!mime)mime=specialMovieMimeType();
-  if(!mime)throw new Error('このブラウザはムービーの録画形式に対応していません');
-  if(hasAudio)stream.addTrack(soundtrack.track);
-  let recorder;
+  let canvas,stream,recorder,source,animation,stopTimer,releaseFlush;
   try{
-    recorder=new MediaRecorder(stream,{videoBitsPerSecond:4800000,audioBitsPerSecond:128000,mimeType:mime});
-  }catch(err){
-    if(!hasAudio)throw err;
-    // Keep the movie export functional if the browser rejects a mixed stream.
-    stream.removeTrack(soundtrack.track);
-    hasAudio=false;
-    mime=specialMovieMimeType();
-    recorder=new MediaRecorder(stream,{videoBitsPerSecond:4800000,mimeType:mime});
-  }
-  const chunks=[];
-  recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
-
-  // The app's deck replay shows the stored sequence; export those SAME
-  // frames rather than independently replaying the source at a different rate.
-  const source=replayImages.length>=2?null:await prepareSpecialMovieVideo({
-    ...replay,replayMode:storedReplay?.mode||replay.replayMode
-  },timeline.slow);
-  if(!source&&replayImages.length<2){
-    throw new Error('スローモーション用の連続コマを準備できませんでした。元動画の処理完了後にもう一度お試しください');
-  }
-  const particles=createMovieParticles(kind,96);
-  let movieVideo=source?.video||null;
-  let videoFailed=!movieVideo;
-  let videoStarted=false;
-  let videoPaused=false;
-  let lastVideoTime=Number(movieVideo?.currentTime)||0;
-  let lastVideoProgressAt=timeline.intro;
-
-  const finished=new Promise((resolve,reject)=>{
-    recorder.onerror=e=>reject(e.error||new Error('動画の録画に失敗しました'));
-    recorder.onstop=()=>resolve(new Blob(chunks,{type:recorder.mimeType||mime}));
-  });
-
-  await soundtrack?.ready;
-  recorder.start(250);
-  if(hasAudio)soundtrack.start(timeline,kind);
-  const begin=performance.now();
-  let lastProgress=-1;
-  try{
-    await new Promise(resolve=>{
-      const tick=now=>{
-        const t=Math.min(timeline.total,(now-begin)/1000);
-        if(movieVideo&&t>=timeline.intro&&!videoStarted){
-          videoStarted=true;
-          movieVideo.play().catch(err=>{
-            videoFailed=true;
-            diag('movie-video-play-fallback',{name:err?.name||'Error',message:String(err?.message||err)});
-          });
-        }
-        if(movieVideo&&!videoPaused&&t>=timeline.intro+timeline.slow){
-          videoPaused=true;
-          try{movieVideo.pause();}catch(e){}
-        }
-        if(movieVideo&&t>=timeline.intro&&t<timeline.intro+timeline.slow){
-          const current=Number(movieVideo.currentTime)||0;
-          if(current>lastVideoTime+.015){
-            lastVideoTime=current;
-            lastVideoProgressAt=t;
-          }
-        }
-        drawSpecialMovieFrame(ctx,{
-          kind,t,timeline,still,video:movieVideo,
-          // Recover visually if Chrome leaves the source video frozen.
-          videoReady:()=>!videoFailed&&(!replayImages.length||t-lastVideoProgressAt<.35),
-          replayImages,
-          replayMode:storedReplay?.mode||replay.replayMode||'forward',
-          particles,w,h
-        });
-        const percent=Math.min(99,Math.floor(t/timeline.total*100));
-        if(percent!==lastProgress&&percent%4===0){
-          lastProgress=percent;
-          onProgress?.(percent);
-        }
-        if(t>=timeline.total)return resolve();
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
+    const still=await waitForMovieWork(loadImage(replay.frameSrc),signal);
+    let storedReplay=null;
+    if(replay.replayCandidateId){
+      try{
+        // Older saved draws can still have a replay ID without a source ID.
+        storedReplay=replay.sourceVideoId&&typeof window.__memoryDeckEnsureReplay==='function'
+          ? await waitForMovieWork(window.__memoryDeckEnsureReplay(replay.replayCandidateId,replay.sourceVideoId,replay.targetTime),signal)
+          : await waitForMovieWork(window.__memoryDeckLoadReplay?.(replay.replayCandidateId),signal);
+      }catch(e){if(signal?.aborted)throw e;console.warn('slow replay source lookup failed',e);}
+    }
+    const timeline=specialMovieTimeline(kind,{
+      ...replay,replaySpan:Number(storedReplay?.span)||replay.replaySpan
     });
+    const replayImages=Array.isArray(storedReplay?.frames)
+      ? (await waitForMovieWork(Promise.all(storedReplay.frames.map(src=>loadImage(src).catch(()=>null))),signal)).filter(Boolean)
+      : [];
+    const portrait=still.naturalHeight>=still.naturalWidth;
+    const w=portrait?720:1280;
+    const h=portrait?1280:720;
+    canvas=document.createElement('canvas');
+    canvas.width=w;canvas.height=h;
+    const ctx=canvas.getContext('2d',{alpha:false});
+    if(!ctx)throw new Error('Canvasを準備できませんでした');
+
+    stream=canvas.captureStream(30);
+    const failedTypes=new Set();
+    let mime=soundtrack?.track?specialMovieMimeType(true,failedTypes):'';
+    if(mime){
+      stream.addTrack(soundtrack.track);
+      while(mime&&!recorder){
+        try{recorder=new MediaRecorder(stream,{videoBitsPerSecond:4800000,audioBitsPerSecond:128000,mimeType:mime});}
+        catch(error){
+          failedTypes.add(mime);
+          mime=specialMovieMimeType(true,failedTypes);
+        }
+      }
+      if(!recorder)stream.removeTrack(soundtrack.track);
+    }
+    const hasAudio=!!recorder;
+    if(!recorder){
+      mime=specialMovieMimeType();
+      if(!mime)throw new Error('このブラウザはムービーの録画形式に対応していません');
+      recorder=new MediaRecorder(stream,{videoBitsPerSecond:4800000,mimeType:mime});
+    }
+    const chunks=[];
+    recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data);};
+
+    // The app's deck replay shows the stored sequence; export those SAME
+    // frames rather than independently replaying the source at a different rate.
+    source=replayImages.length>=2?null:await prepareSpecialMovieVideo({
+      ...replay,replayMode:storedReplay?.mode||replay.replayMode
+    },signal);
+    if(!source&&replayImages.length<2){
+      throw new Error('スローモーション用の連続コマを準備できませんでした。元動画の処理完了後にもう一度お試しください');
+    }
+    const particles=createMovieParticles(kind,96);
+    let movieVideo=source?.video||null;
+    let videoFailed=!movieVideo;
+    let videoStarted=false;
+    let videoPaused=false;
+    let usedVideo=false;
+    let lastVideoTime=Number(movieVideo?.currentTime)||0;
+    let lastVideoProgressAt=timeline.intro;
+
+    const finished=new Promise(resolve=>{
+      recorder.onstop=()=>resolve(new Blob(chunks,{type:recorder.mimeType||mime}));
+    });
+    const failed=new Promise((_,reject)=>{
+      recorder.onerror=e=>reject(e.error||new Error('動画の録画に失敗しました'));
+    });
+    failed.catch(()=>{});
+
+    await waitForMovieWork(soundtrack?.ready,signal);
+    recorder.start(250);
+    if(hasAudio)soundtrack.start(timeline,kind);
+    const begin=performance.now();
+    let lastProgress=-1;
+    const rendered=new Promise((resolve,reject)=>{
+      const tick=now=>{
+        try{
+          const t=Math.min(timeline.total,(now-begin)/1000);
+          if(movieVideo&&t>=timeline.intro&&!videoStarted){
+            videoStarted=true;
+            lastVideoProgressAt=t;
+            movieVideo.play().then(()=>{
+              lastVideoProgressAt=Math.min(timeline.total,(performance.now()-begin)/1000);
+            },err=>{
+              videoFailed=true;
+              diag('movie-video-play-fallback',{name:err?.name||'Error',message:String(err?.message||err)});
+            });
+          }
+          if(movieVideo&&!videoPaused&&t>=timeline.intro+timeline.slow){
+            videoPaused=true;
+            try{movieVideo.pause();}catch(e){}
+          }
+          if(movieVideo&&t>=timeline.intro&&t<timeline.intro+timeline.slow){
+            const current=Number(movieVideo.currentTime)||0;
+            if(current>lastVideoTime+.015){
+              lastVideoTime=current;
+              lastVideoProgressAt=t;
+            }
+          }
+          drawSpecialMovieFrame(ctx,{
+            kind,t,timeline,still,video:movieVideo,
+            // Recover visually if Chrome leaves the source video frozen.
+            videoReady:()=>{
+              const ready=!videoFailed&&movieVideo?.readyState>=2&&t-lastVideoProgressAt<.9;
+              if(ready)usedVideo=true;
+              return ready;
+            },
+            replayImages,
+            replayMode:storedReplay?.mode||replay.replayMode||'forward',
+            particles,w,h
+          });
+          const percent=Math.min(99,Math.floor(t/timeline.total*100));
+          if(percent!==lastProgress&&percent%4===0){
+            lastProgress=percent;
+            onProgress?.(percent);
+          }
+          if(t>=timeline.total){animation=requestAnimationFrame(resolve);return;}
+          animation=requestAnimationFrame(tick);
+        }catch(error){reject(error);}
+      };
+      animation=requestAnimationFrame(tick);
+    });
+    await waitForMovieWork(Promise.race([rendered,failed]),signal);
     try{movieVideo?.pause();}catch(e){}
+    if(recorder.state!=='recording')throw new Error('録画の終了を確認できませんでした。');
     // Flush the encoder while recording is active. WebKit can omit
     // final buffered data on stop, losing up to its last segment.
-    await new Promise(resolve=>{
+    const flush=new Promise(resolve=>{
       let timer;
-      const finish=()=>{clearTimeout(timer);recorder.removeEventListener('dataavailable',finish);resolve();};
+      const finish=()=>{clearTimeout(timer);recorder.removeEventListener('dataavailable',finish);releaseFlush=null;resolve();};
+      releaseFlush=finish;
       recorder.addEventListener('dataavailable',finish,{once:true});
       timer=setTimeout(finish,1000);
       try{recorder.requestData();}catch(e){finish();}
     });
+    await waitForMovieWork(Promise.race([flush,failed]),signal);
+    if(recorder.state!=='recording')throw new Error('録画の終了を確認できませんでした。');
     recorder.stop();
-    const blob=await finished;
+    const timeout=new Promise((_,reject)=>{
+      stopTimer=setTimeout(()=>reject(new Error('録画の終了を確認できませんでした。')),3000);
+    });
+    const blob=await waitForMovieWork(Promise.race([finished,failed,timeout]),signal);
     if(!blob.size)throw new Error('生成したムービーが空でした');
-    const format=await specialMovieDetectFormat(blob);
+    const format=await waitForMovieWork(specialMovieDetectFormat(blob),signal);
     if(!format)throw new Error('生成したムービーの形式を確認できませんでした');
     let movie=new Blob([blob],{type:format==='mp4'?'video/mp4':'video/webm'});
     if(format==='mp4'){
@@ -907,7 +976,7 @@ async function renderSpecialMovie(kind,replay,onProgress,soundtrack){
       // mvhd and a ~3s tkhd header. Phone galleries then show "3 seconds".
       if(typeof window.__memoryFixMp4Duration!=='function')
         throw new Error('動画の再生時間を確定できませんでした。ページを再読み込みしてください');
-      const fixed=await window.__memoryFixMp4Duration(movie,timeline.total);
+      const fixed=await waitForMovieWork(window.__memoryFixMp4Duration(movie,timeline.total),signal);
       // Never offer a clearly truncated recording as a successful export.
       if(Number.isFinite(fixed.seconds)&&fixed.seconds<timeline.total-Math.max(.4,timeline.total*.10))
         throw new Error('動画の末尾を保存できませんでした。もう一度お試しください');
@@ -915,13 +984,19 @@ async function renderSpecialMovie(kind,replay,onProgress,soundtrack){
       diag('movie-duration-normalized',{actualSeconds:fixed.seconds,previousHeaderSeconds:fixed.previousHeaderSeconds});
     }
     onProgress?.(100);
-    return {blob:movie,format,withSound:hasAudio,usedSource:(!!movieVideo&&!videoFailed)||replayImages.length>=2,width:w,height:h};
+    return {blob:movie,format,withSound:hasAudio,usedSource:usedVideo||replayImages.length>=2,width:w,height:h};
   }finally{
-    try{
-      if(recorder.state!=='inactive')recorder.stop();
-    }catch(e){}
-    source?.cleanup?.();
-    stream.getTracks().forEach(t=>t.stop());
+    cancelAnimationFrame(animation);
+    clearTimeout(stopTimer);
+    releaseFlush?.();
+    if(recorder){
+      recorder.onstop=recorder.onerror=recorder.ondataavailable=null;
+      try{if(recorder.state!=='inactive')recorder.stop();}catch(e){}
+    }
+    try{source?.cleanup?.();}finally{
+      stream?.getTracks().forEach(track=>track.stop());
+      if(canvas)canvas.width=canvas.height=0;
+    }
   }
 }
 async function saveCurrentSpecialMovie(){
@@ -932,16 +1007,18 @@ async function saveCurrentSpecialMovie(){
   miracleAutoCloseTimer=null;
 
   if(specialMovieBlob&&specialMovieKey===key){
+    const generation=specialMovieGenerationToken;
     setSpecialMovieButtons('保存先を選択中…',true);
     try{
       const saved=await downloadSpecialMovie();
+      if(generation!==specialMovieGenerationToken)return;
       if(saved.mode==='picker')setSpecialMovieStatus('指定したフォルダへ保存しました。');
       else if(saved.mode==='download')setSpecialMovieStatus(saved.warning||'ダウンロードを開始しました。');
       else setSpecialMovieStatus('');
     }catch(err){
-      setSpecialMovieStatus(err?.message||'保存できませんでした','error');
+      if(generation===specialMovieGenerationToken)setSpecialMovieStatus(err?.message||'保存できませんでした','error');
     }finally{
-      setSpecialMovieButtons('↓ ムービーをもう一度保存',false);
+      if(generation===specialMovieGenerationToken)setSpecialMovieButtons('↓ ムービーをもう一度保存',false);
     }
     return;
   }
@@ -952,40 +1029,36 @@ async function saveCurrentSpecialMovie(){
     return;
   }
 
-  // Unlock Web Audio and open the save picker during the same user gesture.
-  // Waiting until rendering finishes would lose user activation on Android.
+  // Unlock Web Audio while the gesture is active. Native pickers and share
+  // sheets are opened by a fresh save tap once the movie bytes are ready.
   const soundtrack=createSpecialMovieSoundtrack();
-  const expectedMime=specialMovieMimeType(!!soundtrack?.track)||specialMovieMimeType(false);
-  const expectedType=expectedMime.startsWith('video/mp4')?'video/mp4':'video/webm';
-  const suggestedName=specialMovieFilename(replay.kind,{type:expectedType});
+  const needsSaveTap=window.__memoryNeedsInteractiveMediaSave?.();
   specialMovieGenerating=true;
   const generation=++specialMovieGenerationToken;
-  setSpecialMovieButtons('保存先を選択中…',true);
-  setSpecialMovieStatus('動画フォルダ（Movies）への保存をおすすめします。');
+  const controller=new AbortController();
+  specialMovieAbort=controller;
+  setSpecialMovieButtons('🎬 生成中…',true);
+  setSpecialMovieStatus('ムービーを準備しています…');
   try{
-    const destination=await window.__memoryPrepareMediaSave(suggestedName);
-    if(destination.mode==='cancelled'){
-      setSpecialMovieButtons('🎬 ムービー保存',false);
-      setSpecialMovieStatus('');
-      return;
-    }
-    if(generation!==specialMovieGenerationToken)return;
-    setSpecialMovieButtons('🎬 生成中…',true);
-    setSpecialMovieStatus('ムービーを準備しています…');
     const result=await renderSpecialMovie(replay.kind,replay,p=>{
       if(generation===specialMovieGenerationToken)setSpecialMovieStatus('ムービー生成中… '+p+'%');
-    },soundtrack);
+    },soundtrack,controller.signal);
     if(generation!==specialMovieGenerationToken)return;
     if(specialMovieUrl)URL.revokeObjectURL(specialMovieUrl);
     specialMovieBlob=result.blob;
     specialMovieUrl=URL.createObjectURL(result.blob);
     specialMovieKey=key;
-    setSpecialMovieButtons('↓ ムービーをもう一度保存',false);
-    const saved=await downloadSpecialMovie(destination);
-    if(generation!==specialMovieGenerationToken)return;
-    if(saved.mode==='picker')setSpecialMovieStatus('指定したフォルダへ保存しました。');
-    else if(saved.mode==='download')setSpecialMovieStatus(saved.warning||'ダウンロードを開始しました。');
-    else setSpecialMovieStatus('');
+    if(needsSaveTap){
+      setSpecialMovieButtons('↓ ムービーを保存',false);
+      setSpecialMovieStatus('ムービーができました。保存を押してください。');
+    }else{
+      setSpecialMovieButtons('↓ ムービーをもう一度保存',false);
+      const saved=await downloadSpecialMovie();
+      if(generation!==specialMovieGenerationToken)return;
+      if(saved.mode==='picker')setSpecialMovieStatus('指定したフォルダへ保存しました。');
+      else if(saved.mode==='download')setSpecialMovieStatus(saved.warning||'ダウンロードを開始しました。');
+      else setSpecialMovieStatus('');
+    }
     diag('movie-export-success',{kind:replay.kind,usedSource:result.usedSource,size:result.blob.size,format:result.format,withSound:result.withSound,width:result.width,height:result.height});
   }catch(err){
     if(generation!==specialMovieGenerationToken)return;
@@ -995,7 +1068,10 @@ async function saveCurrentSpecialMovie(){
     diag('movie-export-error',{kind:replay.kind,name:err?.name||'Error',message:String(err?.message||err)});
   }finally{
     soundtrack?.cleanup();
-    if(generation===specialMovieGenerationToken)specialMovieGenerating=false;
+    if(generation===specialMovieGenerationToken){
+      specialMovieGenerating=false;
+      specialMovieAbort=null;
+    }
   }
 }
 
@@ -1017,19 +1093,27 @@ function waitForPresentedFrame(el,timeout=450){
     }
   });
 }
-function waitForVideoEvent(el,name,timeout=4000){
+function waitForVideoEvent(el,name,timeout=4000,signal){
   return new Promise((resolve,reject)=>{
+    const events=Array.isArray(name)?name:[name];
     let done=false;
-    const finish=ok=>{
+    const finish=error=>{
       if(done)return;
       done=true;
       clearTimeout(to);
-      el.removeEventListener(name,on);
-      ok?resolve():reject(new Error(name+' timeout'));
+      for(const event of events)el.removeEventListener(event,on);
+      el.removeEventListener('error',onError);
+      signal?.removeEventListener('abort',onAbort);
+      error?reject(error):resolve();
     };
-    const on=()=>finish(true);
-    const to=setTimeout(()=>finish(false),timeout);
-    el.addEventListener(name,on,{once:true});
+    const on=()=>finish();
+    const onError=()=>finish(new Error(name+' failed'));
+    const onAbort=()=>finish(new DOMException('Export cancelled','AbortError'));
+    const to=setTimeout(()=>finish(new Error(name+' timeout')),timeout);
+    for(const event of events)el.addEventListener(event,on,{once:true});
+    el.addEventListener('error',onError,{once:true});
+    signal?.addEventListener('abort',onAbort,{once:true});
+    if(signal?.aborted)onAbort();
   });
 }
 async function seekReplayVideo(el,time,token,timeout=1800){
@@ -1135,6 +1219,7 @@ function cancelMiracleSequence(clearReplay=false){
 }
 function hideMiracleOverlay(clearReplay=false){
   cancelMiracleSequence(clearReplay);
+  miracleOverlay.getAnimations?.({subtree:true}).forEach(animation=>animation.cancel());
   miracleOverlay.className='';
   document.body.classList.remove('labMiracleOpen');
   setLocalizedResultText(miracleKicker,'');
@@ -1245,6 +1330,7 @@ async function attemptReplay(src,targetTime,token,forceReload=false){
 async function captureReverseReplayFrames(src,targetTime,token){
   if(token!==miracleSequenceToken)return null;
   diag('reverse-capture-start',{targetTime:Number(targetTime)||0});
+  let canvas;
   try{
     miracleVideo.pause();
     if(miracleVideo.src!==src){
@@ -1268,11 +1354,12 @@ async function captureReverseReplayFrames(src,targetTime,token){
     const span=endTime-target;
     if(span<.55)return null;
 
-    const canvas=document.createElement('canvas');
-    const maxW=420;
-    const scale=Math.min(1,maxW/(miracleVideo.videoWidth||maxW));
-    canvas.width=Math.max(2,Math.round((miracleVideo.videoWidth||maxW)*scale));
-    canvas.height=Math.max(2,Math.round((miracleVideo.videoHeight||maxW)*scale));
+    const {videoWidth,videoHeight}=miracleVideo;
+    if(!videoWidth||!videoHeight)return null;
+    canvas=document.createElement('canvas');
+    const scale=Math.min(1,420/Math.max(videoWidth,videoHeight));
+    canvas.width=Math.max(2,Math.round(videoWidth*scale));
+    canvas.height=Math.max(2,Math.round(videoHeight*scale));
     const c=canvas.getContext('2d');
 
     const count=Math.max(12,Math.min(18,Math.ceil(span/.18)));
@@ -1282,29 +1369,33 @@ async function captureReverseReplayFrames(src,targetTime,token){
 
     // Capture real source-video frames first. We later show them in reverse,
     // rather than relying on Android to repaint a video element after rapid seeks.
+    const deadline=performance.now()+4200;
     for(let n=0;n<count;n++){
       if(token!==miracleSequenceToken)return null;
-      const p=count===1?0:n/(count-1);
+      const left=deadline-performance.now();
+      if(left<=0)break;
+      const p=n/(count-1);
       const t=target+span*p;
-      const sought=await seekReplayVideo(miracleVideo,t,token,1500);
+      const sought=await seekReplayVideo(miracleVideo,t,token,Math.min(750,left));
       if(!sought){
         diag('reverse-seek-failed',{targetTime:Number(targetTime)||0,captureTime:t,index:n});
+        if(n===0)return null;
         continue;
       }
       if(token!==miracleSequenceToken)return null;
       try{
         c.drawImage(miracleVideo,0,0,canvas.width,canvas.height);
         frames.push(canvas.toDataURL('image/jpeg',.82));
-      }catch(e){}
+      }catch(e){if(n===0)return null;}
     }
-    const result=frames.length>=3?frames:null;
+    const result=frames.length>=Math.ceil(count*.75)?frames:null;
     diag('reverse-capture-end',{ok:!!result,frames:frames.length,targetTime:Number(targetTime)||0});
     return result;
   }catch(err){
     diag('reverse-capture-error',{targetTime:Number(targetTime)||0,name:err?.name||'Error',message:String(err?.message||err)});
     console.warn('reverse frame capture failed',err);
     return null;
-  }
+  }finally{if(canvas)canvas.width=canvas.height=0;}
 }
 async function replayReverseTowardTarget(src,targetTime,token){
   const frames=await captureReverseReplayFrames(src,targetTime,token);
@@ -1655,6 +1746,8 @@ function showMiracle(kind){
 
 async function replayMiracleImmediately(){
   if(!currentMiracleReplay)return;
+  clearTimeout(rareTimer);
+  rareTimer=null;
 
   clearTimeout(miracleAutoCloseTimer);
   miracleAutoCloseTimer=null;
@@ -1701,6 +1794,10 @@ replaySpecialBtn.addEventListener('pointerdown',e=>{
   replayMiracleImmediately();
 },{passive:false});
 const closeMiracle=()=>{
+  if(currentMiracleReplay?.kind==='reversal'&&currentLab?.special==='reversal'){
+    applySpecialFortuneDisplay('reversal',currentLab.fortune);
+    movieResultBtn.style.display='block';
+  }
   hideMiracleOverlay(false);
   dockResult();
 };
@@ -1801,7 +1898,7 @@ function syncGifSourceChooser(){
     ? '保存済み：'+groups.length+'本。画像をタップしてGIFにする動画を選んでください。'
     : (window.__memoryGifUnavailableShortHistoryCount>0
       ? 'GIFにできる過去の動画はありません。旧履歴の1コマだけでは作れません。GIFには2枚以上の保存画像が必要です。'
-      : '過去の動画がありません。新しい動画を選んでください。');
+      : 'GIFに使える保存済みの動画がありません。新しい動画を選んでください。');
   gifSourceNote.textContent='1本ずつGIFにします。別の動画のコマは混ぜません。';
 }
 async function loadGifSource(sourceKey){
@@ -1886,28 +1983,41 @@ gifChoosePast?.addEventListener('click',openGifPast);
 gifSearch?.addEventListener('input',()=>{gifChooserSignature='';syncGifSourceChooser();});
 gifSort?.addEventListener('change',()=>{gifChooserSignature='';syncGifSourceChooser();});
 gifChangeVideo?.addEventListener('click',()=>{
-  gifEditor.hidden=true;clearGifResult();openGifPast();
+  ++gifLoadToken;
+  gifLoading=false;gifLoadedSourceKey=null;gifLoadedFrames=[];
+  gifSource.selectedIndex=-1;
+  gifEditor.hidden=true;gifStatus.style.display='none';
+  clearGifResult();openGifPast();
 });
 gifAddVideo?.addEventListener('click',()=>{
   if(!gifFileInput)return;
+  if(window.__memoryDeckIsBusy?.()){gifStatus.style.display='block';gifStatus.textContent='別の動画分析またはバックアップ・復元が実行中です';return;}
   gifFileInput.value='';gifFileInput.click();
 });
 gifFileInput?.addEventListener('change',async()=>{
   const files=Array.from(gifFileInput.files||[]);
+  gifFileInput.value='';
   if(!files.length)return;
+  const token=++gifLoadToken;
+  gifImportToken=token;
+  const isCurrent=()=>token===gifLoadToken&&document.body.dataset.appView==='gif';
   gifAddVideo.disabled=true;
+  gifLoading=true;gifLoadedSourceKey=null;gifLoadedFrames=[];
   gifEditor.hidden=true;clearGifResult();
+  syncGifSourceChooser();
   gifStatus.style.display='block';
   gifStatus.textContent='動画からGIF用のコマを抽出しています。端末内で処理します…';
   try{
     const imported=await window.__memoryDeckHandleFiles?.(files,{gifOnly:true});
-    if(document.body.dataset.appView!=='gif')return;
-    await window.__memoryGifOpen?.();
-    if(document.body.dataset.appView!=='gif')return;
+    if(!isCurrent())return;
+    const sources=await window.__memoryGifListSources?.();
+    if(!isCurrent())return;
+    gifSourceCatalog=Array.isArray(sources)?sources:[];
+    gifChooserSignature='';
     const sourceKey=Array.isArray(imported)?String(imported[0]||''):'';
     if(sourceKey&&gifSourceCatalog.some(g=>g.id===sourceKey)){
-      gifSource.value=sourceKey;
       syncGifSourceChooser();
+      gifSource.value=sourceKey;
       await loadGifSource(sourceKey);
     }else{
       openGifPast();
@@ -1915,13 +2025,22 @@ gifFileInput?.addEventListener('change',async()=>{
       gifStatus.textContent='新しく取り込める動画がありませんでした。保存済みの動画を選ぶか形式を確認してください。';
     }
   }catch(err){
+    if(!isCurrent())return;
     console.error('GIF video import failed',err);
     gifStatus.style.display='block';
     gifStatus.textContent='動画を取り込めませんでした: '+(err?.message||err);
   }finally{
-    gifAddVideo.disabled=false;gifFileInput.value='';
+    if(token===gifLoadToken){
+      gifLoading=false;
+      if(document.body.dataset.appView==='gif')syncGifSourceChooser();
+    }
+    if(gifImportToken===token){gifImportToken=null;gifAddVideo.disabled=false;}
   }
 });
+function historyTime(value){
+  return (typeof value==='number'||typeof value==='string'&&value.trim())&&Number.isFinite(Number(value))
+    ? Number(value) : null;
+}
 function renderHistory(){
   historyEl.innerHTML='';
   historyEmpty.style.display=history.length?'none':'block';
@@ -1936,32 +2055,41 @@ function renderHistory(){
     card.innerHTML='<img alt=""><div><strong></strong><span></span><em>結果を見る</em></div>';
     card.querySelector('img').src=x.image;
     card.querySelector('strong').textContent=(i+1)+'回目 ・ '+historyLabel;
-    card.querySelector('span').textContent=x.deckMode
-      ? (x.sourceName||'動画')+' ・ '+x.time.toFixed(1)+'秒'
-      : '元動画 '+x.time.toFixed(1)+'秒';
+    const time=historyTime(x.time);
+    const source=x.deckMode?(x.sourceName||'動画'):'元動画';
+    card.querySelector('span').textContent=time===null?source:source+' ・ '+time.toFixed(1)+'秒';
     card.addEventListener('click',()=>showHistoryEntry(x));
     window.MemoryI18n.localize(card);
     historyEl.appendChild(card);
   });
   syncGifSourceChooser();
 }
-function persistDrawHistory(){
+let historyWrites=Promise.resolve();
+function writeDrawEntry(entry){
+  const stored={...entry};
+  delete stored.image;
+  return stored;
+}
+function persistDrawHistory(entry=null){
   if(!activeCreation?.id)return;
-  activeCreation.drawHistory=history.map(x=>{const y={...x};delete y.image;return y;});
+  activeCreation.drawHistory=history.map(writeDrawEntry);
   activeCreation.updatedAt=Date.now();
-  if(typeof dbPut==='function')dbPut(activeCreation).catch(e=>console.error('draw history save failed',e));
+  const id=activeCreation.id,stored=entry?writeDrawEntry(entry):null;
+  historyWrites=historyWrites.then(()=>persistCreationDraw(id,stored))
+    .catch(e=>console.error('draw history save failed',e));
 }
 function restoreDrawHistory(x){
   const saved=Array.isArray(x?.drawHistory)?x.drawHistory:[];
-  history=saved.slice(-40).map(entry=>{
+  history=saved.slice(-40).filter(entry=>entry&&typeof entry==='object').map(entry=>{
     const idx=Number.isInteger(entry.index)?entry.index:null;
-    return {...entry,image:entry.image||(idx!==null?x?.frames?.[idx]:null)||''};
+    const time=historyTime(entry.time);
+    return {...entry,time,targetTime:historyTime(entry.targetTime)??time,image:entry.image||(idx!==null?x?.frames?.[idx]:null)||''};
   }).filter(entry=>entry.image);
   renderHistory();
 }
 function addHistory(item){
   const time=Number(activeCreation?.times?.[currentIndex]);
-  history.push({
+  const entry={
     image:playImageEl.currentSrc||playImageEl.src,
     time:Number.isFinite(time)?time:currentIndex,
     targetTime:Number.isFinite(time)?time:currentIndex,
@@ -1971,7 +2099,7 @@ function addHistory(item){
     lucky:item.lucky||null,
     special:item.special||null,
     plain:!!item.plain,
-    message:messageEl?.textContent||'',
+    message:item.plain?'':resultTextSources.get(messageEl)??messageEl?.textContent??'',
     deckMode:!!activeCreation?.deckMode,
     sourceVideoId:activeCreation?.deckSourceIds?.[currentIndex]||null,
     sourceName:activeCreation?.deckSourceNames?.[currentIndex]||null,
@@ -1979,13 +2107,15 @@ function addHistory(item){
     replayMode:activeCreation?.deckReplayModes?.[currentIndex]||null,
     replaySpan:activeCreation?.deckReplaySpans?.[currentIndex]||0,
     drawnAt:Date.now()
-  });
+  };
+  history.push(entry);
   if(history.length>40)history.shift();
   renderHistory();
-  persistDrawHistory();
+  persistDrawHistory(entry);
 }
 function showHistoryEntry(x){
   cancelRouletteSpin();
+  window.__memoryDeckDetachHistoryPlayback?.(activeCreation);
   window.__memoryStopRouletteEffects?.();
   clearSpecial();
   undockResult();
@@ -2053,7 +2183,7 @@ function showHistoryEntry(x){
   }
 
   const photoAction=document.getElementById('photoAction');
-  if(photoAction)photoAction.style.display='inline-flex';
+  if(photoAction)photoAction.style.display=x.plain?'none':'inline-flex';
 
   tapHintEl.textContent='履歴を表示中。写真をタップするとルーレットを再開します';
   dockResult();
@@ -2166,7 +2296,7 @@ function showLabResult(){
 /* Distinguish an intentional tap from a scroll gesture. */
 let stageGesture=null;
 stageEl.addEventListener('pointerdown',e=>{
-  if(e.target.closest('button,a,input,label'))return;
+  if(e.target.closest('button,a,input,label,select,textarea,[role="button"]'))return;
   stageGesture={id:e.pointerId,x:e.clientX,y:e.clientY,t:performance.now(),moved:false};
   e.stopImmediatePropagation();
 },true);
@@ -2178,6 +2308,7 @@ window.addEventListener('pointerup',e=>{
   if(!stageGesture||e.pointerId!==stageGesture.id)return;
   const g=stageGesture;
   stageGesture=null;
+  if(!stageEl.contains(e.target)||e.target.closest?.('button,a,input,label,select,textarea,[role="button"]'))return;
   const moved=g.moved||Math.hypot(e.clientX-g.x,e.clientY-g.y)>12;
   if(moved||performance.now()-g.t>700)return;
   e.preventDefault();
@@ -2221,10 +2352,11 @@ window.__memoryOnRouletteExit=()=>{
   stageGesture=null;
 };
 
-saveBtn.addEventListener('pointerdown',async e=>{
+saveBtn.addEventListener('click',async e=>{
   e.preventDefault();
   e.stopPropagation();
-  if(!currentLab||running)return;
+  if(!currentLab?.lucky||running||saveBtn.disabled)return;
+  const result=currentLab;
 
   saveBtn.disabled=true;
   saveBtn.textContent='保存中…';
@@ -2241,18 +2373,20 @@ saveBtn.addEventListener('pointerdown',async e=>{
       special:currentLab.special,
       targetTime:Number(activeCreation?.times?.[currentIndex])
     });
-    saveBtn.textContent='✓ 保存しました';
+    if(currentLab===result&&!running)saveBtn.textContent='✓ 保存しました';
     await renderCollection();
   }catch(err){
     console.error(err);
-    saveBtn.disabled=false;
-    saveBtn.textContent='保存できませんでした';
+    if(currentLab===result&&!running){
+      saveBtn.disabled=false;
+      saveBtn.textContent='保存できませんでした';
+    }
   }
 },{passive:false});
 
 clearHistoryBtn.addEventListener('click',()=>{
   history=[];
-  if(activeCreation?.id){activeCreation.drawHistory=[];activeCreation.updatedAt=Date.now();if(typeof dbPut==='function')dbPut(activeCreation).catch(e=>console.error('draw history clear failed',e));}
+  persistDrawHistory();
   renderHistory();
   // Draw history is independent from the GIF of all extracted frames.
 });
@@ -2431,14 +2565,15 @@ function lzwEncode(pixels,minCodeSize=8){
   const clear=1<<minCodeSize;
   const end=clear+1;
   const codeSize=minCodeSize+1;
-  const out=[];
+  const out=new Uint8Array(Math.ceil((pixels.length+Math.floor(pixels.length/200)+2)*codeSize/8));
+  let length=0;
   let bitBuf=0,bitCount=0,sinceClear=0;
 
   const emit=code=>{
     bitBuf|=code<<bitCount;
     bitCount+=codeSize;
     while(bitCount>=8){
-      out.push(bitBuf&255);
+      out[length++]=bitBuf&255;
       bitBuf>>=8;
       bitCount-=8;
     }
@@ -2454,20 +2589,55 @@ function lzwEncode(pixels,minCodeSize=8){
     }
   }
   emit(end);
-  if(bitCount>0)out.push(bitBuf&255);
-  return out;
+  if(bitCount>0)out[length++]=bitBuf&255;
+  return out.subarray(0,length);
+}
+function gifWriter(){
+  const chunks=[];
+  let chunk=new Uint8Array(65536),used=0;
+  const flush=()=>{
+    chunks.push(chunk);
+    chunk=new Uint8Array(chunk.length);
+    used=0;
+  };
+  return {
+    push(...values){
+      for(const value of values){
+        if(used===chunk.length)flush();
+        chunk[used++]=value;
+      }
+    },
+    write(data){
+      for(let offset=0;offset<data.length;){
+        if(used===chunk.length)flush();
+        const length=Math.min(chunk.length-used,data.length-offset);
+        chunk.set(data.subarray(offset,offset+length),used);
+        used+=length;offset+=length;
+      }
+    },
+    blob(){return new Blob([...chunks,chunk.subarray(0,used)],{type:'image/gif'});}
+  };
 }
 function appendSubBlocks(writer,data){
   for(let i=0;i<data.length;i+=255){
     const n=Math.min(255,data.length-i);
     writer.push(n);
-    for(let j=0;j<n;j++)writer.push(data[i+j]);
+    writer.write(data.subarray(i,i+n));
   }
   writer.push(0);
 }
-window.__memoryShareEncodeGif=(frames,delay)=>makeGif(frames,()=>{},delay,()=>false);
+window.__memoryShareEncodeGif=(frames,delay,isCancelled)=>makeGif(frames,null,delay,isCancelled);
 async function makeGif(entries,onProgress,delay=50,isCancelled=()=>false){
+  if(!Array.isArray(entries)||entries.length<2||entries.length>120||
+      entries.some(entry=>typeof entry?.image!=='string'||!entry.image)||
+      !Number.isInteger(delay)||delay<1||delay>65535)
+    throw new Error('GIFの画像または表示間隔が不正です');
+  const check=()=>{
+    if(isCancelled())throw new Error('GIF生成が中断されました');
+  };
+  check();
   const first=await loadImage(entries[0].image);
+  check();
   const maxW=360,maxH=480;
   const scale=Math.min(1,maxW/first.naturalWidth,maxH/first.naturalHeight);
   const w=Math.max(2,Math.round(first.naturalWidth*scale));
@@ -2476,57 +2646,49 @@ async function makeGif(entries,onProgress,delay=50,isCancelled=()=>false){
   canvas.width=w;
   canvas.height=h;
   const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  const bytes=[];
+  const bytes=gifWriter();
 
   'GIF89a'.split('').forEach(ch=>bytes.push(ch.charCodeAt(0)));
   bytes.push(...u16(w),...u16(h),0x70,0,0);
   bytes.push(0x21,0xFF,0x0B,...Array.from('NETSCAPE2.0').map(c=>c.charCodeAt(0)),0x03,0x01,0x00,0x00,0x00);
 
-  for(let fi=0;fi<entries.length;fi++){
-    if(isCancelled())throw new Error('GIF生成が中断されました');
-    const img=fi===0?first:await loadImage(entries[fi].image);
-    ctx.clearRect(0,0,w,h);
-    ctx.fillStyle='#000';
-    ctx.fillRect(0,0,w,h);
+  try{
+    for(let fi=0;fi<entries.length;fi++){
+      check();
+      const img=fi===0?first:await loadImage(entries[fi].image);
+      check();
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#000';
+      ctx.fillRect(0,0,w,h);
 
-    const s=Math.min(w/img.naturalWidth,h/img.naturalHeight);
-    const dw=Math.round(img.naturalWidth*s);
-    const dh=Math.round(img.naturalHeight*s);
-    ctx.drawImage(img,Math.round((w-dw)/2),Math.round((h-dh)/2),dw,dh);
+      const s=Math.min(w/img.naturalWidth,h/img.naturalHeight);
+      const dw=Math.round(img.naturalWidth*s);
+      const dh=Math.round(img.naturalHeight*s);
+      ctx.drawImage(img,Math.round((w-dw)/2),Math.round((h-dh)/2),dw,dh);
 
-    const d=ctx.getImageData(0,0,w,h).data;
-    const palette=buildAdaptivePalette(d,256);
-    const idx=mapToPalette(d,palette);
+      const d=ctx.getImageData(0,0,w,h).data;
+      const palette=buildAdaptivePalette(d,256);
+      const idx=mapToPalette(d,palette);
 
-    bytes.push(0x21,0xF9,0x04,0x00,...u16(delay),0x00,0x00);
-    bytes.push(0x2C,0,0,0,0,...u16(w),...u16(h),0x87);
-    for(const q of palette)bytes.push(q[0],q[1],q[2]);
-    bytes.push(0x08);
-    appendSubBlocks(bytes,lzwEncode(idx,8));
+      bytes.push(0x21,0xF9,0x04,0x00,...u16(delay),0x00,0x00);
+      bytes.push(0x2C,0,0,0,0,...u16(w),...u16(h),0x87);
+      for(const q of palette)bytes.push(q[0],q[1],q[2]);
+      bytes.push(0x08);
+      appendSubBlocks(bytes,lzwEncode(idx,8));
 
-    onProgress?.(fi+1,entries.length);
-    await new Promise(r=>setTimeout(r,0));
-  }
+      onProgress?.(fi+1,entries.length);
+      await new Promise(r=>setTimeout(r,0));
+    }
 
-  bytes.push(0x3B);
-  return new Blob([new Uint8Array(bytes)],{type:'image/gif'});
+    check();
+    bytes.push(0x3B);
+    return bytes.blob();
+  }finally{canvas.width=canvas.height=0;}
 }
 
-const DB='babyExpressionRouletteLabDB';
 const STORE='dailyPhotos';
 
-function labDB(){
-  return new Promise((resolve,reject)=>{
-    const r=indexedDB.open(DB,1);
-    r.onupgradeneeded=()=>{
-      if(!r.result.objectStoreNames.contains(STORE)){
-        r.result.createObjectStore(STORE,{keyPath:'id'});
-      }
-    };
-    r.onsuccess=()=>resolve(r.result);
-    r.onerror=()=>reject(r.error);
-  });
-}
+function labDB(){return openFavoriteDB();}
 async function labSave(item){
   const db=await labDB();
   await new Promise((resolve,reject)=>{
@@ -2534,9 +2696,11 @@ async function labSave(item){
     tx.objectStore(STORE).put(item);
     tx.oncomplete=resolve;
     tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
   });
+  window.__memoryInvalidateFavoriteBytes?.();
 
-  const all=await labAll();
+  const all=(await labAll()).filter(photo=>!pendingFavoriteDeletes.has(photo.id)&&!finalizedFavoriteDeletes.has(photo.id));
   if(all.length>40){
     const old=all.slice(40);
     const db2=await labDB();
@@ -2546,7 +2710,9 @@ async function labSave(item){
       old.forEach(x=>st.delete(x.id));
       tx.oncomplete=resolve;
       tx.onerror=()=>reject(tx.error);
+      tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
     });
+    window.__memoryInvalidateFavoriteBytes?.();
   }
 }
 async function labAll(){
@@ -2557,31 +2723,68 @@ async function labAll(){
     r.onerror=()=>reject(r.error);
   });
 }
-async function labDelete(id){
+async function labDelete(ids){
   const db=await labDB();
-  return new Promise((resolve,reject)=>{
-    const tx=db.transaction(STORE,'readwrite');
-    tx.objectStore(STORE).delete(id);
+  await new Promise((resolve,reject)=>{
+    const tx=db.transaction(STORE,'readwrite',{durability:'strict'});
+    const store=tx.objectStore(STORE);
+    for(const id of ids)store.delete(id);
     tx.oncomplete=resolve;
     tx.onerror=()=>reject(tx.error);
+    tx.onabort=()=>reject(tx.error||new Error('IndexedDB transaction aborted'));
   });
+  window.__memoryInvalidateFavoriteBytes?.();
 }
-async function commitPendingFavoriteDeletes(){
-  const ids=[...pendingFavoriteDeletes];
-  if(!ids.length)return;
-  pendingFavoriteDeletes.clear();
-  const failed=[];
-  for(const id of ids){
-    try{await labDelete(id);}
-    catch(err){
-      failed.push(id);
-      console.error('favorite delete commit failed',err);
+const favoriteDeleteJournal='memory-roulette-finalized-favorite-delete-v1:';
+const finalizedFavoriteDeletes=new Set();
+const favoriteDeleteStatus=document.createElement('p');
+favoriteDeleteStatus.className='note';
+favoriteDeleteStatus.hidden=true;
+favoriteDeleteStatus.setAttribute('role','status');
+collectionEl.before(favoriteDeleteStatus);
+let favoriteDeleteQueue=Promise.resolve();
+function readFavoriteDeleteJournal(){
+  try{
+    return Object.keys(localStorage).filter(key=>key.startsWith(favoriteDeleteJournal))
+      .map(key=>key.slice(favoriteDeleteJournal.length)).filter(Boolean);
+  }catch(error){console.warn('favorite delete journal unreadable',error);return [];}
+}
+function writeFavoriteDeleteJournal(ids,remove=false){
+  try{
+    for(const id of ids){
+      const key=favoriteDeleteJournal+id;
+      if(remove)localStorage.removeItem(key);
+      else localStorage.setItem(key,'1');
     }
-  }
-  failed.forEach(id=>pendingFavoriteDeletes.add(id));
-  await renderCollection();
+  }catch(error){console.warn('favorite delete journal write failed',error);}
+}
+function commitPendingFavoriteDeletes(){
+  const ids=new Set([...readFavoriteDeleteJournal(),...finalizedFavoriteDeletes,...pendingFavoriteDeletes]);
+  pendingFavoriteDeletes.clear();
+  if(!ids.size)return favoriteDeleteQueue;
+  ids.forEach(id=>finalizedFavoriteDeletes.add(id));
+  // Persist the intent synchronously because pagehide can freeze IndexedDB work.
+  writeFavoriteDeleteJournal([...ids]);
+  favoriteDeleteQueue=favoriteDeleteQueue.then(async()=>{
+    const requested=[...ids].filter(id=>finalizedFavoriteDeletes.has(id));
+    if(!requested.length)return;
+    try{
+      await labDelete(requested);
+      favoriteDeleteStatus.hidden=true;
+    }catch(error){
+      setLocalizedResultText(favoriteDeleteStatus,'お気に入りを削除できませんでした。もう一度お試しください。');
+      favoriteDeleteStatus.hidden=false;
+      console.error('favorite delete commit failed',error);
+    }
+    requested.forEach(id=>finalizedFavoriteDeletes.delete(id));
+    writeFavoriteDeleteJournal(requested,true);
+    await renderCollection();
+  }).catch(error=>console.error('favorite list refresh after delete failed',error));
+  return favoriteDeleteQueue;
 }
 window.__memoryCommitFavoriteDeletes=commitPendingFavoriteDeletes;
+window.addEventListener('pagehide',commitPendingFavoriteDeletes);
+window.addEventListener('pageshow',event=>{if(event.persisted)commitPendingFavoriteDeletes();});
 
 function setFavoriteDeleteState(card,button,pending){
   card.classList.toggle('is-pending-delete',pending);
@@ -2590,40 +2793,34 @@ function setFavoriteDeleteState(card,button,pending){
 }
 async function downloadDailyPhoto(item){
   if(!item?.image)return false;
-  const declaredType=typeof item.image==='string'&&item.image.startsWith('data:')
-    ? (item.image.slice(5,item.image.indexOf(',')).split(';')[0]||'image/jpeg')
-    : 'image/jpeg';
-  const hintedExt=declaredType.includes('png')?'png':declaredType.includes('webp')?'webp':'jpg';
-  const stem='memory-moment-'+new Date(item.createdAt||Date.now()).toISOString().replace(/[:.]/g,'-');
-  // Open the picker before awaiting image decoding or fetching.
-  const destinationPromise=window.__memoryPrepareMediaSave(stem+'.'+hintedExt);
   try{
-    let blob;
-    if(typeof item.image==='string'&&item.image.startsWith('data:')){
-      const comma=item.image.indexOf(',');
-      const meta=item.image.slice(5,comma);
-      const type=(meta.split(';')[0]||'image/jpeg');
-      const raw=/;base64/i.test(meta)
-        ?atob(item.image.slice(comma+1))
-        :decodeURIComponent(item.image.slice(comma+1));
-      const bytes=new Uint8Array(raw.length);
-      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
-      blob=new Blob([bytes],{type});
-    }else{
-      blob=await (await fetch(item.image)).blob();
-    }
-    const type=blob.type||'image/jpeg';
-    const ext=type.includes('png')?'png':type.includes('webp')?'webp':'jpg';
-    const destination=await destinationPromise;
-    const saved=await window.__memoryWriteMediaSave(blob,stem+'.'+ext,destination);
-    return saved.mode==='cancelled'?null:true;
+    const data=typeof item.image==='string'?/^data:image\/(png|jpeg|jpg|webp|gif)(?:;charset=[\w-]+)?;base64,/i.exec(item.image):null;
+    if(!data)return false;
+    const raw=atob(item.image.slice(data[0].length));
+    const bytes=Uint8Array.from(raw,char=>char.charCodeAt(0));
+    const isPng=bytes.length>=8&&[137,80,78,71,13,10,26,10].every((value,index)=>bytes[index]===value);
+    const isJpeg=bytes.length>=3&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255;
+    const isWebp=bytes.length>=12&&raw.startsWith('RIFF')&&raw.slice(8,12)==='WEBP';
+    const isGif=bytes.length>=14&&/^GIF8[79]a/.test(raw);
+    if(!isPng&&!isJpeg&&!isWebp&&!isGif)return false;
+    const type=isPng?'image/png':isWebp?'image/webp':isGif?'image/gif':'image/jpeg';
+    const ext=isPng?'png':isWebp?'webp':isGif?'gif':'jpg';
+    const created=new Date(item.createdAt||Date.now());
+    const time=Number.isFinite(created.getTime())?created:new Date();
+    const stem='memory-moment-'+time.toISOString().replace(/[:.]/g,'-');
+    // Decode and validate during the tap, before asking for a native path.
+    const saved=await window.__memorySaveMediaFile(new Blob([bytes],{type}),stem+'.'+ext);
+    return saved.mode==='cancelled'?null:saved;
   }catch(err){
     diag('daily-photo-download-error',{name:err?.name||'Error',message:String(err?.message||err)});
     return false;
   }
 }
+let collectionRenderGeneration=0;
 async function renderCollection(){
-  const all=await labAll();
+  const generation=++collectionRenderGeneration;
+  const all=(await labAll()).filter(photo=>!finalizedFavoriteDeletes.has(photo.id));
+  if(generation!==collectionRenderGeneration)return;
   const homeFavoriteCount=document.getElementById('homeFavoriteCount');
   if(homeFavoriteCount)homeFavoriteCount.textContent=all.length?all.length+'枚保存':'まだありません';
   collectionEl.innerHTML='';
@@ -2636,7 +2833,7 @@ async function renderCollection(){
     const card=document.createElement('article');
     card.className='labPhotoCard';
     const d=new Date(x.createdAt);
-    card.innerHTML='<img alt="保存した思い出の写真"><div class="labPhotoMeta"><strong></strong><span></span><div class="labPhotoActions"><button type="button" class="labPhotoDownload">画像をダウンロード</button><button type="button" class="labPhotoOpen">開く</button></div></div><div class="labDeleteState" aria-live="polite"><strong>削除しました</strong><span>この画面を離れるまで取り消せます</span></div><button type="button" class="labDelete" aria-label="お気に入りから削除">削除</button>';
+    card.innerHTML='<img alt="保存した思い出の写真"><div class="labPhotoMeta"><strong></strong><span></span><div class="labPhotoActions"><button type="button" class="labPhotoDownload">画像をダウンロード</button><button type="button" class="labPhotoOpen">開く</button></div><p class="labPhotoSaveStatus note" role="status" hidden></p></div><div class="labDeleteState" aria-live="polite"><strong>削除しました</strong><span>この画面を離れるまで取り消せます</span></div><button type="button" class="labDelete" aria-label="お気に入りから削除">削除</button>';
     card.querySelector('img').src=x.image;
     const mark=x.special==='reversal'?'🌈 ':x.special==='miracle'?'✨ ':'';
     card.querySelector('strong').textContent=mark+resolvedDisplayFortune(x)+' ・ '+(x.luckyColor||'')+' ・ '+(x.luckyPoint||'');
@@ -2645,12 +2842,19 @@ async function renderCollection(){
       e.preventDefault();
       e.stopPropagation();
       const btn=e.currentTarget;
+      const status=card.querySelector('.labPhotoSaveStatus');
+      status.hidden=true;
       btn.disabled=true;
       const old=btn.textContent;
       btn.textContent='保存中…';
       const ok=await downloadDailyPhoto(x);
-      btn.textContent=ok===null?'キャンセルしました':ok?'✓ 保存しました':'保存できませんでした';
-      if(ok)showDownloadNotice(x);
+      btn.textContent=ok===null?'キャンセルしました':ok?(ok.warning?old:'✓ 保存しました'):'保存できませんでした';
+      if(ok&&card.isConnected&&document.body.dataset.appView==='favorites'){
+        if(ok.warning){
+          status.hidden=false;
+          window.MemoryI18n.setText(status,ok.warning);
+        }else showDownloadNotice(x);
+      }
       setTimeout(()=>{btn.textContent=old;btn.disabled=false;},1300);
     });
     card.querySelector('.labPhotoOpen').addEventListener('click',e=>{
@@ -2683,7 +2887,7 @@ async function renderCollection(){
 }
 
 renderHistory();
-renderCollection().catch(console.error);
+commitPendingFavoriteDeletes().then(renderCollection).catch(console.error);
 // On a direct #gif URL or refresh, navigation.js runs before this script is loaded.
 if(document.body.dataset.appView==='gif'){
   window.__memoryGifOpen().catch(err=>console.error('GIF initial load failed',err));

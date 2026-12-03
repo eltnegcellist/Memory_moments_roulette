@@ -22,18 +22,25 @@ function forceTop(){
   requestAnimationFrame(()=>{go();requestAnimationFrame(go);});
   setTimeout(go,60);
 }
+function closeView(view){
+  try{
+    if(view==='play')window.__memoryExitRoulette?.();
+    if(view==='gif')window.__memoryGifClose?.();
+    if(view==='share')window.__memoryShareOnClose?.();
+    if(view==='share-picker')window.__memoryShareOnPickerClose?.();
+  }catch(err){console.error('view cleanup failed',err);}
+}
 function applyView(view){
   const target=VALID.has(view)?view:'home';
   // Android's edge-swipe Back changes history without clicking #backBtn.
-  if(currentView==='play'&&target!=='play'){
-    try{window.__memoryExitRoulette?.();}catch(err){console.error('roulette exit failed',err);}
-  }
-  if(currentView==='gif'&&target!=='gif'){
-    try{window.__memoryGifClose?.();}catch(err){console.error('GIF cleanup failed',err);}
+  if(currentView!==target){
+    closeView(currentView);
+    window.__memoryDismissMediaSaveFallback?.();
   }
   if(currentView==='favorites'&&target!=='favorites'){
     Promise.resolve(window.__memoryCommitFavoriteDeletes?.()).catch(err=>console.error('favorite delete commit failed',err));
   }
+  if(currentView!==target)window.__memoryDismissFavoriteOverlays?.();
   const enteringGif=target==='gif'&&currentView!=='gif';
   document.body.dataset.appView=target;
   document.querySelectorAll('[data-app-view]').forEach(el=>{
@@ -94,8 +101,8 @@ document.addEventListener('click',e=>{
     const input=document.getElementById('fileInput');
     if(input){
       // Clearing before opening allows choosing the same video again.
-      // The active extraction holds its own File[] snapshot.
-      input.disabled=false;
+      // Never override the busy state of an active extraction or transfer.
+      if(input.disabled||window.__memoryDeckIsBusy?.()){alert('別の動画分析またはバックアップ・復元が実行中です');return;}
       input.value='';
       input.click();
     }
@@ -118,17 +125,19 @@ document.addEventListener('click',e=>{
   }
 });
 
-document.getElementById('fileInput')?.addEventListener('change',e=>{
-  if(e.currentTarget.files?.length)navigate('create');
-});
-
 // Leaving the PWA/document may trigger pagehide instead of popstate.
-window.addEventListener('pagehide',()=>{
-  if(currentView==='play'){
-    try{window.__memoryExitRoulette?.();}catch(err){console.error('roulette pagehide cleanup failed',err);}
-  }
+window.addEventListener('pagehide',()=>closeView(currentView));
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted)return;
+  if(currentView==='gif')Promise.resolve(window.__memoryGifOpen?.()).catch(err=>console.error('GIF page init failed',err));
+  if(currentView==='share')window.__memoryShareOnOpen?.();
+  if(currentView==='share-picker')window.__memoryShareOnPickerOpen?.();
 });
-window.addEventListener('popstate',()=>applyView(routeFromHash()));
-window.addEventListener('hashchange',()=>applyView(routeFromHash()));
+function applyHistoryRoute(){
+  const view=routeFromHash();
+  if(view!==currentView)applyView(view);
+}
+window.addEventListener('popstate',applyHistoryRoute);
+window.addEventListener('hashchange',applyHistoryRoute);
 applyView(routeFromHash());
 })();

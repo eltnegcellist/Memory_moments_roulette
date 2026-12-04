@@ -23,8 +23,8 @@
     },
     {
       "path": "deck.js",
-      "bytes": 134815,
-      "sha256": "04d7ca94631d3b44bae0baba9ebd460b2e57aa66e670e3565d6f40a58b00b326"
+      "bytes": 134447,
+      "sha256": "df1c1fbe9f2b69102e1318df965d773727f0d9f0edca2e8c178203b170bb7301"
     },
     {
       "path": "deluxe.css",
@@ -63,8 +63,8 @@
     },
     {
       "path": "index.html",
-      "bytes": 58512,
-      "sha256": "b6c4ddbcc29c28956f15690762a85ce98df98bdf57e94ae14c4f8dc02455e483"
+      "bytes": 58517,
+      "sha256": "1313f27a329793649fc091b76e6bbd23c365452a5d2a7b2383653f14630fdf25"
     },
     {
       "path": "manifest.intl.webmanifest",
@@ -118,8 +118,8 @@
     },
     {
       "path": "sw.js",
-      "bytes": 4251,
-      "sha256": "4c1b66963bcb45eaa3d39781089eec2dc257befe2c4315de1987d16feb1deefb"
+      "bytes": 4272,
+      "sha256": "cc17e22e50eac06a49daaeaa9ccb7fd6ffd7ed1dd32b7d3a0e3e740c6e823550"
     },
     {
       "path": "wheel.js",

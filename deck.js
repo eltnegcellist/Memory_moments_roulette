@@ -1781,7 +1781,7 @@ window.__memoryDeckHandleFiles=async(files,options={})=>{
       window.MemoryI18n.setMessage(deckNotice, '{0}', () => errors.map(({name,error}) =>
         name + ': ' + window.MemoryI18n.errorDetail(error)).join(' / '));
       deckNotice.className='note deckNotice warn';
-    }else if(options.gifOnly||duplicates){
+    }else if(options.gifOnly){
       window.MemoryI18n.setText(deckNotice,msg);
       deckNotice.className='note deckNotice ok';
     }else{
